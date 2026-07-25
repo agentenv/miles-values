@@ -589,6 +589,7 @@ def get_advantages_and_returns_batch(
     gamma,
     lambd,
     chunked: bool = True,
+    outcome_rewards=None,
 ):
     """
     Batched GAE with CP support.
@@ -597,6 +598,9 @@ def get_advantages_and_returns_batch(
         response_lengths:  list[int], each sample's response_len
         values_list:       list[Tensor], each shape = [resp_len_i]
         rewards_list:      list[Tensor], same shape
+        outcome_rewards:   optional list[float], scalar outcome reward per sample.
+                           Added to the last response token AFTER CP gather so it
+                           always lands on the correct global position.
     Output:
         advantages_list:   list[Tensor], each shape = [resp_len_i]
         returns_list:      list[Tensor], same shape
@@ -617,11 +621,13 @@ def get_advantages_and_returns_batch(
             full_values_list = []
             full_rewards_list = []
 
-            for total_len, resp_len, v, r in zip(
+            for i, (total_len, resp_len, v, r) in enumerate(zip(
                 total_lengths, response_lengths, values_list, rewards_list, strict=False
-            ):
+            )):
                 full_v = all_gather_with_cp(v, total_len, resp_len)
                 full_r = all_gather_with_cp(r, total_len, resp_len)
+                if outcome_rewards is not None:
+                    full_r[-1] += outcome_rewards[i]
                 full_values_list.append(full_v)
                 full_rewards_list.append(full_r)
 
@@ -629,6 +635,9 @@ def get_advantages_and_returns_batch(
         else:
             full_values_list = values_list
             full_rewards_list = rewards_list
+            if outcome_rewards is not None:
+                for i, r in enumerate(full_rewards_list):
+                    r[-1] += outcome_rewards[i]
 
         # pad to max_len for batched GAE
         max_len = max(response_lengths)

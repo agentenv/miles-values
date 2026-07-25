@@ -2,10 +2,28 @@ from argparse import Namespace
 from collections.abc import Iterator
 
 import torch
+import torch.nn.functional as F
 
 from miles.backends.training_utils.cp_utils import allgather_cp_redistribute, get_logits_and_tokens_offset_with_cp
 from miles.backends.training_utils.loss_hub.math_utils import calculate_log_probs_and_entropy
 from miles.backends.training_utils.parallel import get_parallel_state
+
+
+def _value_support(args: Namespace, device: torch.device) -> torch.Tensor:
+    """Return the categorical support vector for classification value loss."""
+    low, high = args.value_reward_range
+    return torch.linspace(low, high, args.value_num_bins, dtype=torch.float32, device=device)
+
+
+def predict_values_from_logits(logits: torch.Tensor, args: Namespace) -> torch.Tensor:
+    """Convert value head logits to scalar predictions.
+
+    For MSE mode (output_size=1): squeeze the last dim.
+    For classification mode (output_size=num_bins): softmax expectation over support.
+    """
+    if getattr(args, "value_loss_type", "mse") == "classification":
+        return logits.float().softmax(dim=-1) @ _value_support(args, logits.device)
+    return logits.squeeze(-1).float()
 
 
 def get_responses(
@@ -218,13 +236,12 @@ def get_values(
 ) -> dict[str, list[torch.Tensor]]:
     """Extract per-token value predictions over response tokens.
 
-    For each sample, extracts response-aligned chunks from the value head
-    output and squeezes the final dimension from `[R, 1]` to `[R]`.
+    For MSE mode, squeezes `[R, 1]` to `[R]`.
+    For classification mode, computes `softmax(logits) @ support` to get `[R]`.
 
     Args:
-        logits: Value head output with shape `[1, T, 1]`.
-        args: Configuration (passed to `get_responses` which uses
-            `rollout_temperature` even though values don't need temperature).
+        logits: Value head output with shape `[1, T, D]` where D=1 (MSE) or num_bins (classification).
+        args: Configuration namespace.
         unconcat_tokens: List of token tensors per sample.
         total_lengths: Total sequence lengths per sample.
         response_lengths: Response segment lengths per sample.
@@ -232,8 +249,7 @@ def get_values(
         non_loss_data: Unused; kept for signature compatibility.
 
     Returns:
-        Dict with key "values" mapping to a list of `[R]` value tensors
-        per sample.
+        Dict with key "values" mapping to a list of `[R]` scalar value tensors per sample.
     """
     value_list = []
     for logits_chunk, _ in get_responses(
@@ -244,8 +260,7 @@ def get_values(
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
     ):
-        assert logits_chunk.size(-1) == 1, f"{logits_chunk.shape}"
-        value_list.append(logits_chunk.squeeze(-1))
+        value_list.append(predict_values_from_logits(logits_chunk, args))
 
     res = {
         "values": value_list,

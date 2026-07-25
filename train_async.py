@@ -44,18 +44,27 @@ async def train(args):
             rollout_data_next_future = rollout_manager.generate.remote(rollout_id + 1)
 
         if args.use_critic:
-            critic_task = await eager_create_task(critic_model.train(rollout_id, rollout_data_curr_ref))
-            if rollout_id >= args.num_critic_only_steps:
-                await actor_model.train(rollout_id, rollout_data_curr_ref)
-            await critic_task
+            if getattr(args, "colocate_critic", False):
+                # Colocate-critic: critic trains first, returns values via Ray refs,
+                # then actor trains using those values as external_data.
+                value_results = await critic_model.train(rollout_id, rollout_data_curr_ref)
+                if rollout_id >= args.num_critic_only_steps:
+                    await actor_model.train(rollout_id, rollout_data_curr_ref, external_data=value_results)
+            else:
+                # Separated-critic: critic and actor train concurrently, sync via NCCL.
+                critic_task = await eager_create_task(critic_model.train(rollout_id, rollout_data_curr_ref))
+                if rollout_id >= args.num_critic_only_steps:
+                    await actor_model.train(rollout_id, rollout_data_curr_ref)
+                await critic_task
         else:
             await actor_model.train(rollout_id, rollout_data_curr_ref)
 
         if should_run_periodic_action(rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout):
-            await actor_model.save_model(
-                rollout_id,
-                force_sync=rollout_id == args.num_rollout - 1,
-            )
+            if (not args.use_critic) or (rollout_id >= args.num_critic_only_steps):
+                await actor_model.save_model(
+                    rollout_id,
+                    force_sync=rollout_id == args.num_rollout - 1,
+                )
             if args.use_critic:
                 await critic_model.save_model(
                     rollout_id,
@@ -64,14 +73,20 @@ async def train(args):
             if args.rollout_global_dataset:
                 await rollout_manager.save.remote(rollout_id)
 
-        if (rollout_id + 1) % args.update_weights_interval == 0:
+        # During critic-only steps, actor weights are unchanged — skip the
+        # expensive sync + weight-version bump entirely.
+        if (rollout_id + 1) % args.update_weights_interval == 0 and rollout_id >= args.num_critic_only_steps:
             # sync generate before update weights to prevent update weight in the middle of generation
             rollout_data_curr_ref = (await x) if (x := rollout_data_next_future) is not None else None
             rollout_data_next_future = None
             await actor_model.update_weights()
 
-        if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
-            await rollout_manager.eval.remote(rollout_id)
+        # Skip eval during critic-only steps — actor weights (and thus
+        # rollout engine weights) are unchanged, so eval results would be
+        # identical to the previous eval.
+        if rollout_id >= args.num_critic_only_steps:
+            if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
+                await rollout_manager.eval.remote(rollout_id)
 
     await rollout_manager.dispose.remote()
 

@@ -136,6 +136,21 @@ class MegatronTrainRayActor(TrainRayActor):
         verify_megatron_parallel_state(self.model)
 
         if role == "critic":
+            # Critic needs a weights_backuper so that wake_up() can restore
+            # all parameters (including the randomly-initialized value head)
+            # after TMS pause zeroes GPU memory.  Without this, the value head
+            # weights are lost on the first sleep/wake cycle.
+            self.weights_backuper = TensorBackuper.create(
+                source_getter=lambda: named_params_and_buffers(
+                    self.args,
+                    self.model,
+                    convert_to_global_name=args.megatron_to_hf_mode == "raw",
+                    translate_gpu_to_cpu=not self.args.enable_weights_backuper,
+                ),
+                single_tag=None if args.enable_weights_backuper else "critic",
+            )
+            self._active_model_tag = "critic"
+            self.weights_backuper.backup("critic")
             if self.args.offload_train:
                 self.sleep()
             return
@@ -207,12 +222,40 @@ class MegatronTrainRayActor(TrainRayActor):
 
         return start_rollout_id
 
+    @property
+    def _need_reconnect_rollout_engines(self) -> bool:
+        """Whether sleep/wake must disconnect/reconnect NCCL to rollout engines.
+
+        True when actor uses NCCL weight sync (``UpdateWeightFromDistributed``)
+        and will sleep between train() and update_weights().  After
+        ``tms.pause()`` the communicator's GPU-side buffers are invalid, so
+        disconnect before pause and reconnect after resume.
+
+        colocate_critic: actor auto-sleeps at end of train(), so wake_up is
+        needed before update_weights regardless of whether args.colocate is set
+        (hybrid mode sets colocate=True but still needs reconnect because TMS
+        pause zeroes GPU memory).
+        """
+        colocate_critic = getattr(self.args, "colocate_critic", False)
+        return (
+            self.role == "actor"
+            and self.args.offload_train
+            and self.args.use_critic
+            and (not self.args.colocate or colocate_critic)
+            and hasattr(self, "weight_updater")
+            and hasattr(self.weight_updater, "disconnect_rollout_engines")
+        )
+
     @timer
     def sleep(self) -> None:
         assert self.args.offload_train
 
         clear_memory(clear_host_memory=True)
         print_memory("before offload model")
+
+        if self._need_reconnect_rollout_engines:
+            self.weight_updater.disconnect_rollout_engines()
+
         destroy_process_groups()
 
         tag = "default" if is_lora_enabled(self.args) else None
@@ -231,6 +274,13 @@ class MegatronTrainRayActor(TrainRayActor):
         tag = "default" if is_lora_enabled(self.args) else None
         torch_memory_saver.resume(tag=tag)
 
+        # TMS resume may return zeroed-out GPU memory instead of the original
+        # data (observed with LD_PRELOAD hook mode).  When a CPU backup exists,
+        # unconditionally restore from it so that the model weights are always
+        # correct after wake_up.
+        if hasattr(self, "weights_backuper") and hasattr(self, "_active_model_tag"):
+            self.weights_backuper.restore(self._active_model_tag)
+
         clear_memory()
         reload_process_groups()
         print_memory("after wake_up model")
@@ -238,7 +288,7 @@ class MegatronTrainRayActor(TrainRayActor):
     @property
     def _enable_weight_backup(self) -> bool:
         """Weight backup is only needed for CPU-side model switching or colocated tensor weight sync."""
-        return self.with_ref or self.with_opd_teacher or self.args.keep_old_actor or self.args.colocate
+        return self.with_ref or self.with_opd_teacher or self.args.keep_old_actor or self.args.colocate or getattr(self.args, "colocate_critic", False)
 
     def _switch_model(self, target_tag: str) -> None:
         if not self._enable_weight_backup:
@@ -269,7 +319,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 store_prefix=store_prefix,
             )
 
-    def train(self, rollout_id: int, rollout_data_ref: Box) -> None:
+    def train(self, rollout_id: int, rollout_data_ref: Box, external_data=None):
         self._last_rollout_id = rollout_id
         if self.args.offload_train:
             self.wake_up()
@@ -281,11 +331,25 @@ class MegatronTrainRayActor(TrainRayActor):
                 return
 
         if self.role == "critic":
-            return self.train_critic(rollout_id, rollout_data)
+            result = self.train_critic(rollout_id, rollout_data)
         else:
-            return self.train_actor(rollout_id, rollout_data)
+            result = self.train_actor(rollout_id, rollout_data, external_data=external_data)
 
-    def train_critic(self, rollout_id: int, rollout_data: RolloutBatch) -> None:
+        # Colocate-critic: each model auto-sleeps after train() so the other
+        # can wake_up on the same GPUs.  Backup updated weights before sleep
+        # so wake_up() can restore them (otherwise TMS pause zeroes GPU memory
+        # and the training progress is lost).
+        if getattr(self.args, "colocate_critic", False) and self.args.offload_train:
+            if self.role == "critic" and hasattr(self, "weights_backuper"):
+                self.weights_backuper.backup("critic")
+            del rollout_data
+            self.sleep()
+
+        return result
+
+    def train_critic(self, rollout_id: int, rollout_data: RolloutBatch):
+        colocate_critic = getattr(self.args, "colocate_critic", False)
+
         # Create data iterator for log_probs and train.
         data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
         rollout_data.update(
@@ -298,25 +362,48 @@ class MegatronTrainRayActor(TrainRayActor):
             )
         )
 
-        if rollout_id >= self.args.num_critic_only_steps:
+        if not colocate_critic and rollout_id >= self.args.num_critic_only_steps:
+            # Separated-critic: sync values to actor via NCCL
             sync_actor_critic_data(self.args, rollout_data, self._actor_critic_groups)
 
-        compute_advantages_and_returns(self.args, rollout_data)
+        # Critic can use a separate λ for computing value targets (returns).
+        # --critic-lambd=1.0 gives Monte Carlo returns (lower bias) while
+        # actor can use λ=0.95 (lower variance).
+        critic_lambd = getattr(self.args, "critic_lambd", None)
+        compute_advantages_and_returns(self.args, rollout_data, lambd_override=critic_lambd)
 
-        self.args.loss_type = "value_loss"
-        train(
-            rollout_id,
-            self.model,
-            self.optimizer,
-            self.opt_param_scheduler,
-            data_iterator,
-            num_microbatches,
-        )
+        # Detach returns to prevent "backward through graph a second time"
+        # when multiple microbatches or critic epochs reuse the same targets.
+        if "returns" in rollout_data:
+            rollout_data["returns"] = [r.detach() for r in rollout_data["returns"]]
+        if "advantages" in rollout_data:
+            rollout_data["advantages"] = [a.detach() for a in rollout_data["advantages"]]
+
+        num_critic_epochs = getattr(self.args, "num_critic_epochs", 1)
+        for epoch in range(num_critic_epochs):
+            data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
+            self.args.loss_type = "value_loss"
+            train(
+                rollout_id,
+                self.model,
+                self.optimizer,
+                self.opt_param_scheduler,
+                data_iterator,
+                num_microbatches,
+            )
+
+        # Colocate-critic: return values to CPU for actor via Ray object store
+        if colocate_critic:
+            parallel_state = get_parallel_state()
+            if parallel_state.is_pp_last_stage and "values" in rollout_data:
+                from ..training_utils.data import tensors_to_cpu
+                return {"values": tensors_to_cpu(rollout_data["values"])}
+            return {}
 
     def _use_rollout_replay(self, m) -> bool:
         return getattr(self.args, f"use_rollout_{m.name}_replay", False)
 
-    def train_actor(self, rollout_id: int, rollout_data: RolloutBatch) -> None:
+    def train_actor(self, rollout_id: int, rollout_data: RolloutBatch, external_data=None) -> None:
         # Create data iterator for log_probs and train.
         data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
 
@@ -378,11 +465,22 @@ class MegatronTrainRayActor(TrainRayActor):
                             m.clear_all_forward()
 
                 if self.args.use_critic:
-                    sync_actor_critic_data(
-                        self.args,
-                        rollout_data,
-                        self._actor_critic_groups,
-                    )
+                    if getattr(self.args, "colocate_critic", False):
+                        # Colocate-critic: receive values from external_data (CPU tensors)
+                        if external_data is not None:
+                            parallel_state = get_parallel_state()
+                            if parallel_state.is_pp_last_stage:
+                                values = external_data.get("values")
+                                if values is not None:
+                                    from ..training_utils.data import tensors_to_gpu
+                                    rollout_data["values"] = tensors_to_gpu(values)
+                    else:
+                        # Separated-critic: sync values via NCCL
+                        sync_actor_critic_data(
+                            self.args,
+                            rollout_data,
+                            self._actor_critic_groups,
+                        )
                 if self._active_model_tag != "actor":
                     self._switch_model("actor")
 
@@ -439,8 +537,15 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.args.debug_rollout_only:
             return
 
-        # torch dist may trigger nccl communication during saving.
-        if self.args.offload_train:
+        # Colocate-critic: model already slept after train(); need to wake up.
+        colocate_critic_wake = (
+            getattr(self.args, "colocate_critic", False)
+            and self.args.offload_train
+        )
+        if colocate_critic_wake:
+            self.wake_up()
+        elif self.args.offload_train:
+            # torch dist may trigger nccl communication during saving.
             reload_process_groups()
 
         if self.args.async_save:
@@ -458,7 +563,9 @@ class MegatronTrainRayActor(TrainRayActor):
 
             save_hf_model(self.args, rollout_id, self.model)
 
-        if self.args.offload_train:
+        if colocate_critic_wake:
+            self.sleep()
+        elif self.args.offload_train:
             destroy_process_groups()
 
     @timer
@@ -473,10 +580,16 @@ class MegatronTrainRayActor(TrainRayActor):
         engine_gpu_offsets = info.engine_gpu_offsets
         del info
 
-        if self.args.offload_train:
+        # After colocate-critic train(), actor slept → NCCL groups to engines
+        # were disconnected.  Need full wake_up (tms.resume + reload PGs) and
+        # reconnect before pushing weights.
+        reconnect = self._need_reconnect_rollout_engines
+        if reconnect:
+            self.wake_up()
+        elif self.args.offload_train:
             reload_process_groups()
 
-        if has_new_engines:
+        if has_new_engines or reconnect:
             self.weight_updater.connect_rollout_engines(
                 rollout_engines,
                 rollout_engine_lock,
@@ -484,13 +597,15 @@ class MegatronTrainRayActor(TrainRayActor):
                 engine_gpu_offsets=engine_gpu_offsets,
             )
             dist.barrier(group=get_gloo_group())
-            if dist.get_rank() == 0:
+            if dist.get_rank() == 0 and has_new_engines:
                 ray.get(self.rollout_manager.clear_updatable_has_new_engines.remote())
 
         if self.args.debug_skip_weight_update:
             if dist.get_rank() == 0:
                 logger.warning("Skipping actor-to-rollout weight update because " "--debug-skip-weight-update is set.")
-            if self.args.offload_train:
+            if reconnect:
+                self.sleep()
+            elif self.args.offload_train:
                 destroy_process_groups()
             return
 
@@ -518,7 +633,9 @@ class MegatronTrainRayActor(TrainRayActor):
                 else:
                     self.weights_backuper.backup("old_actor")
 
-        if self.args.offload_train:
+        if reconnect:
+            self.sleep()
+        elif self.args.offload_train:
             destroy_process_groups()
 
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:

@@ -13,7 +13,7 @@ from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.types import RolloutBatch
 
 
-def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) -> None:
+def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch, *, lambd_override: float | None = None) -> None:
     """Compute advantages and returns in-place based on `args.advantage_estimator`.
 
     This function extracts rewards, log-probs, values, and masks from
@@ -34,6 +34,9 @@ def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) 
             "rewards", "values", "response_lengths", "loss_masks",
             "total_lengths"). Modified in-place to add "advantages" and
             "returns" keys, each mapping to lists of tensors per sample.
+        lambd_override: If not None, override ``args.lambd`` for this call.
+            Used by critic to compute value targets with a different λ
+            (e.g. λ_critic=1.0 for Monte Carlo returns).
     """
     log_probs: list[torch.Tensor] = rollout_data.get("rollout_log_probs" if args.use_rollout_logprobs else "log_probs")
     ref_log_probs: list[torch.Tensor] = rollout_data.get("ref_log_probs")
@@ -71,6 +74,7 @@ def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) 
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         values=values,
+        lambd_override=lambd_override,
     )
 
     # Apply on-policy distillation KL penalty to advantages (orthogonal to advantage estimator)
@@ -87,7 +91,6 @@ def compute_advantages_and_returns(args: Namespace, rollout_data: RolloutBatch) 
 
     rollout_data["advantages"] = advantages
     rollout_data["returns"] = returns
-
 
 def loss_function(
     args: Namespace,

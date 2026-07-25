@@ -23,6 +23,13 @@ from miles.utils.replay_base import routing_replay_manager
 logger = logging.getLogger(__name__)
 
 
+def _value_head_output_size(args: argparse.Namespace) -> int:
+    """Return the value head output dimension based on loss type."""
+    if getattr(args, "value_loss_type", "mse") == "classification":
+        return getattr(args, "value_num_bins", 2)
+    return 1
+
+
 # Adapt from https://github.com/volcengine/verl/blob/c3b20575d2bc815fcccd84bddb4c0401fc4b632b/verl/models/llama/megatron/layers/parallel_linear.py#L82
 class LinearForLastLayer(torch.nn.Linear):
     def __init__(
@@ -80,7 +87,9 @@ def get_model_provider_func(
             # Apply critic output layer if needed
             if post_process and role == "critic":
                 model.output_layer = LinearForLastLayer(
-                    input_size=model.config.hidden_size, output_size=1, config=model.config
+                        input_size=model.config.hidden_size,
+                    output_size=_value_head_output_size(args),
+                    config=model.config,
                 )
             return model
 
@@ -253,7 +262,9 @@ def get_model_provider_func(
             model = GPTModel(**kwargs)
 
         if post_process and role == "critic":
-            model.output_layer = LinearForLastLayer(input_size=config.hidden_size, output_size=1, config=config)
+            model.output_layer = LinearForLastLayer(
+                input_size=config.hidden_size, output_size=_value_head_output_size(args), config=config
+            )
 
         return model
 

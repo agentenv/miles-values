@@ -40,7 +40,11 @@ async def train(args):
         await rollout_manager.eval.remote(rollout_id=0)
 
     async def offload_train():
-        if args.offload_train:
+        if getattr(args, "colocate_critic", False):
+            # Colocate-critic: each model auto-sleeps inside train(),
+            # so no explicit offload needed here.
+            pass
+        elif args.offload_train:
             if args.use_critic:
                 await critic_model.offload()
                 if rollout_id >= args.num_critic_only_steps:
@@ -81,10 +85,25 @@ async def train(args):
             await rollout_manager.offload.remote(tags=offload_tags)
 
         if args.use_critic:
-            critic_task = await eager_create_task(critic_model.train(rollout_id, rollout_data_ref))
-            if rollout_id >= args.num_critic_only_steps:
-                await actor_model.train(rollout_id, rollout_data_ref)
-            await critic_task
+            if getattr(args, "colocate_critic", False):
+                # Colocate-critic: submit critic first (returns Ray ObjectRefs),
+                # then submit actor with those refs as external_data.
+                # Ray auto-resolves the dependency: actor won't wake_up until
+                # critic has finished and slept, preventing GPU OOM.
+                value_refs = critic_model.submit_train(rollout_id, rollout_data_ref)
+                if rollout_id >= args.num_critic_only_steps:
+                    actor_refs = actor_model.submit_train(
+                        rollout_id, rollout_data_ref, external_data=value_refs,
+                    )
+                    await asyncio.gather(*actor_refs)
+                else:
+                    await asyncio.gather(*value_refs)
+            else:
+                # Separated-critic: critic and actor train concurrently, sync via NCCL.
+                critic_task = await eager_create_task(critic_model.train(rollout_id, rollout_data_ref))
+                if rollout_id >= args.num_critic_only_steps:
+                    await actor_model.train(rollout_id, rollout_data_ref)
+                await critic_task
         else:
             await actor_model.train(rollout_id, rollout_data_ref)
 
@@ -92,14 +111,31 @@ async def train(args):
             await save(rollout_id)
 
         await offload_train()
-        if args.offload_rollout:
+
+        # Sync actor weights to rollout engines.
+        # During critic-only steps, actor weights are unchanged but we still
+        # need to onload → update_weights → onload_kv when colocate is enabled,
+        # to ensure CUDA graphs are rebuilt AFTER weight sync (otherwise repeated
+        # bare onload/offload cycles corrupt CUDA graph state).
+        if rollout_id >= args.num_critic_only_steps:
+            if args.offload_rollout:
+                await rollout_manager.onload_weights.remote()
+            await actor_model.update_weights()
+            if args.offload_rollout:
+                await rollout_manager.onload_kv.remote()
+        elif args.offload_rollout and args.colocate:
+            # Critic-only + colocate: engines were offloaded for critic training,
+            # must onload with proper weight sync before next generate().
             await rollout_manager.onload_weights.remote()
-        await actor_model.update_weights()
-        if args.offload_rollout:
+            await actor_model.update_weights()
             await rollout_manager.onload_kv.remote()
 
-        if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
-            await rollout_manager.eval.remote(rollout_id)
+        # Skip eval during critic-only steps — actor weights (and thus
+        # rollout engine weights) are unchanged, so eval results would be
+        # identical to the previous eval.
+        if rollout_id >= args.num_critic_only_steps:
+            if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
+                await rollout_manager.eval.remote(rollout_id)
 
     await rollout_manager.dispose.remote()
 

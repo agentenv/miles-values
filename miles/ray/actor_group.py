@@ -115,9 +115,33 @@ class RayTrainGroup:
             "init", self.args, self.role, with_ref=self.with_ref, with_opd_teacher=self.with_opd_teacher
         )
 
-    async def train(self, rollout_id, rollout_data_ref):
-        """Do one rollout training"""
-        await self._broadcast("train", rollout_id, rollout_data_ref)
+    def submit_train(self, rollout_id, rollout_data_ref, external_data=None):
+        """Submit train tasks and return Ray ObjectRefs without awaiting.
+
+        Used by colocate-critic training: critic returns refs immediately, actor
+        receives them as ``external_data`` so Ray auto-resolves the dependency
+        (actor won't start until critic finishes).
+        """
+        if external_data is not None and isinstance(external_data, list):
+            assert len(external_data) == len(self._actor_handles)
+            return [
+                actor.train.remote(rollout_id, rollout_data_ref, external_data=ed)
+                for actor, ed in zip(self._actor_handles, external_data, strict=True)
+            ]
+        return [
+            actor.train.remote(rollout_id, rollout_data_ref, external_data=external_data)
+            for actor in self._actor_handles
+        ]
+
+    async def train(self, rollout_id, rollout_data_ref, external_data=None):
+        """Do one rollout training.
+
+        ``external_data`` is used in colocate-critic mode: critic returns
+        per-worker CPU value dicts; actor receives them to skip NCCL sync.
+        When it is a list, each element is sent to the corresponding worker.
+        """
+        refs = self.submit_train(rollout_id, rollout_data_ref, external_data=external_data)
+        return await asyncio.gather(*refs)
 
     async def save_model(self, rollout_id, force_sync=False):
         """Save actor model"""
