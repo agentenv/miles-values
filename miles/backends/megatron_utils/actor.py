@@ -64,6 +64,13 @@ class MegatronTrainRayActor(TrainRayActor):
 
         super().init(args, role, with_ref, with_opd_teacher=with_opd_teacher)
 
+        # Whether torch_memory_saver.pause() is currently in effect.  wake_up()
+        # only restores weights from CPU when GPU memory was really released, so
+        # that a wake_up() on a never-slept model cannot revert it to an older
+        # backup -- the separated critic wake_up()s every step but only sleeps
+        # at init.
+        self._is_paused = False
+
         for m in all_replay_managers:
             m.register_replay_list_func = register_replay_list_sequential
         routing_replay_manager.register_replay_list_func = register_replay_list_moe
@@ -139,19 +146,19 @@ class MegatronTrainRayActor(TrainRayActor):
             # Critic needs a weights_backuper so that wake_up() can restore
             # all parameters (including the randomly-initialized value head)
             # after TMS pause zeroes GPU memory.  Without this, the value head
-            # weights are lost on the first sleep/wake cycle.
-            self.weights_backuper = TensorBackuper.create(
-                source_getter=lambda: named_params_and_buffers(
-                    self.args,
-                    self.model,
-                    convert_to_global_name=args.megatron_to_hf_mode == "raw",
-                    translate_gpu_to_cpu=not self.args.enable_weights_backuper,
-                ),
-                single_tag=None if args.enable_weights_backuper else "critic",
-            )
-            self._active_model_tag = "critic"
-            self.weights_backuper.backup("critic")
+            # weights are lost on the first sleep/wake cycle.  Only useful when
+            # the critic can actually be paused, and sleep() fills the backup.
             if self.args.offload_train:
+                self.weights_backuper = TensorBackuper.create(
+                    source_getter=lambda: named_params_and_buffers(
+                        self.args,
+                        self.model,
+                        convert_to_global_name=args.megatron_to_hf_mode == "raw",
+                        translate_gpu_to_cpu=not self.args.enable_weights_backuper,
+                    ),
+                    single_tag=None if args.enable_weights_backuper else "critic",
+                )
+                self._active_model_tag = "critic"
                 self.sleep()
             return
 
@@ -250,6 +257,14 @@ class MegatronTrainRayActor(TrainRayActor):
     def sleep(self) -> None:
         assert self.args.offload_train
 
+        # Keep the CPU backup in sync with the weights we are about to release:
+        # wake_up() restores from it.  The actor refreshes "actor" at the end of
+        # train_actor(), but the critic's backup would otherwise only ever be
+        # written at init, and a stale one silently reverts whatever
+        # train_critic() just learned.
+        if self.role == "critic" and hasattr(self, "weights_backuper"):
+            self.weights_backuper.backup("critic")
+
         clear_memory(clear_host_memory=True)
         print_memory("before offload model")
 
@@ -260,6 +275,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         tag = "default" if is_lora_enabled(self.args) else None
         torch_memory_saver.pause(tag=tag)
+        self._is_paused = True
 
         print_memory("after offload model")
 
@@ -271,15 +287,29 @@ class MegatronTrainRayActor(TrainRayActor):
         assert self.args.offload_train
         print_memory("before wake_up model")
 
+        was_paused = self._is_paused
         tag = "default" if is_lora_enabled(self.args) else None
         torch_memory_saver.resume(tag=tag)
+        self._is_paused = False
 
         # TMS resume may return zeroed-out GPU memory instead of the original
-        # data (observed with LD_PRELOAD hook mode).  When a CPU backup exists,
-        # unconditionally restore from it so that the model weights are always
-        # correct after wake_up.
-        if hasattr(self, "weights_backuper") and hasattr(self, "_active_model_tag"):
-            self.weights_backuper.restore(self._active_model_tag)
+        # data (observed with LD_PRELOAD hook mode), so restore from the CPU
+        # backup -- but only when there is something meaningful to restore:
+        #   - after a real pause, because a restore following a no-op resume
+        #     would roll the weights back to whenever the backup was taken
+        #     (the separated critic wakes every step but sleeps only at init);
+        #   - when the active tag has been backed up, otherwise there is
+        #     nothing to copy from.  Params still survive the pause in that
+        #     case: actor_group.py launches offload_train workers with
+        #     TMS_INIT_ENABLE_CPU_BACKUP=1, so TMS itself mirrors the training
+        #     memory to host.
+        if (
+            was_paused
+            and (active_tag := getattr(self, "_active_model_tag", None)) is not None
+            and hasattr(self, "weights_backuper")
+            and self.weights_backuper.has_backup(active_tag)
+        ):
+            self.weights_backuper.restore(active_tag)
 
         clear_memory()
         reload_process_groups()
@@ -335,13 +365,10 @@ class MegatronTrainRayActor(TrainRayActor):
         else:
             result = self.train_actor(rollout_id, rollout_data, external_data=external_data)
 
-        # Colocate-critic: each model auto-sleeps after train() so the other
-        # can wake_up on the same GPUs.  Backup updated weights before sleep
-        # so wake_up() can restore them (otherwise TMS pause zeroes GPU memory
-        # and the training progress is lost).
+        # Colocate-critic: each model auto-sleeps after train() so the other can
+        # wake_up on the same GPUs.  sleep() refreshes the CPU backup, so the
+        # weights this step produced survive the pause.
         if getattr(self.args, "colocate_critic", False) and self.args.offload_train:
-            if self.role == "critic" and hasattr(self, "weights_backuper"):
-                self.weights_backuper.backup("critic")
             del rollout_data
             self.sleep()
 

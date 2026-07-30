@@ -31,6 +31,11 @@ class TensorBackuper(ABC):
     def backup(self, tag: str):
         raise NotImplementedError
 
+    @abstractmethod
+    def has_backup(self, tag: str) -> bool:
+        """Whether ``backup(tag)`` has been called, i.e. ``restore(tag)`` is valid."""
+        raise NotImplementedError
+
     def copy(self, *, src_tag: str, dst_tag: str):
         raise NotImplementedError
 
@@ -59,6 +64,10 @@ class _TensorBackuperNormal(TensorBackuper):
                 backup_dict[name] = torch.empty_like(param, device=torch.device("cpu"), pin_memory=True)
             backup_dict[name].copy_(param.detach(), non_blocking=True)
         torch.cuda.synchronize()
+
+    def has_backup(self, tag: str) -> bool:
+        # `_backups` is a defaultdict: test membership without inserting an entry.
+        return tag in self._backups and len(self._backups[tag]) > 0
 
     @torch.no_grad()
     def copy(self, *, src_tag: str, dst_tag: str):
@@ -95,6 +104,9 @@ class _TensorBackuperNoop(TensorBackuper):
         assert tag == self._single_tag
         self._backup_hash_dict = _compute_hash_dict(dict(self._source_getter()))
         torch.cuda.synchronize()
+
+    def has_backup(self, tag: str) -> bool:
+        return tag == self._single_tag and self._backup_hash_dict is not None
 
     def restore(self, tag: str) -> None:
         assert tag == self._single_tag
