@@ -42,6 +42,7 @@ import torch
 
 from miles.backends.training_utils.parallel import get_parallel_state
 
+
 def _compute_adaptive_lambd(
     effective_length: int,
     alpha: float,
