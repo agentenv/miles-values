@@ -76,7 +76,6 @@ def compute_advantages(
 
     elif args.advantage_estimator == "gae_adaptive":
         from miles.backends.training_utils.loss_hub.gae_adaptive import (
-            _DEFAULT_LAMBD_CAP,
             get_gae_adaptive_advantages,
         )
         _gae_cfg = getattr(args, "gae_adaptive", None) or {}
@@ -100,7 +99,6 @@ def compute_advantages(
             min_length=int(_gae_cfg.get("min_length", 50)),
             chunked_threshold=int(_gae_cfg.get("chunked_threshold", 8192)),
             chunk_size=int(_gae_cfg.get("chunk_size", 128)),
-            lambd_cap=float(_gae_cfg.get("lambd_cap", _DEFAULT_LAMBD_CAP)),
         )
 
     else:
