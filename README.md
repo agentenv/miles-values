@@ -28,13 +28,13 @@ It brings together four ideas that reinforce each other:
 3. **Regression-as-Classification value loss** — train the critic as a categorical distribution (two-hot / HL-Gauss) instead of scalar MSE.
 4. **Value Pretrain** — warm-start the critic on offline rollouts before RL, so early advantages are not pure noise.
 
-These notes are written up in three Zhihu articles (Chinese):
+These notes are written up in three Zhihu articles:
 
 | # | Article | Topic |
 | :-- | :-- | :-- |
-| 1 | [SAO 以及小规模实验](https://zhuanlan.zhihu.com/p/2064452938018322060) | SAO, Colocate-PPO, regression-as-classification, first math experiments |
+| 1 | [SAO and small-scale experiments](https://zhuanlan.zhihu.com/p/2064452938018322060) | SAO, Colocate-PPO, regression-as-classification, first math experiments |
 | 2 | [credit-assignment is all you need](https://zhuanlan.zhihu.com/p/2064646116927344943) | Why agentic RL stalls, PivotRL / prefix-replay, credit assignment |
-| 3 | [value-pretrain 的碎碎念](https://zhuanlan.zhihu.com/p/2066503866091410176) | Value pretraining at scale, HL-Gauss vs MSE, 35A3 + 128k agentic results |
+| 3 | [Notes on value-pretrain](https://zhuanlan.zhihu.com/p/2066503866091410176) | Value pretraining at scale, HL-Gauss vs MSE, 35A3 + 128k agentic results |
 
 ---
 
@@ -278,11 +278,11 @@ Add a value-pretrained critic with `--critic-load /path/to/value_pretrain_ckpt`.
 - **Q-function pretraining**: *Do You Really Need to Pretrain Q-Functions for Online RL Fine-tuning?*, arXiv:2607.27203
 - **PivotRL**: *High Accuracy Agentic Post-Training at Low Compute Cost*; *Agent RL via Pivotal-Aware Self-Feedback Retry*; *Multi-Turn On-Policy Distillation with Prefix Replay*; *TreeRL*
 
-### Blog notes (Zhihu, Chinese)
+### Blog notes (Zhihu)
 
 - [SAO 以及小规模实验](https://zhuanlan.zhihu.com/p/2064452938018322060)
 - [credit-assignment is all you need](https://zhuanlan.zhihu.com/p/2064646116927344943)
-- [value-pretrain 的碎碎念](https://zhuanlan.zhihu.com/p/2066503866091410176)
+- [Notes on value-pretrain](https://zhuanlan.zhihu.com/p/2066503866091410176)
 
 ---
 
