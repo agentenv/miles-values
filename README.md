@@ -280,7 +280,7 @@ Add a value-pretrained critic with `--critic-load /path/to/value_pretrain_ckpt`.
 
 ### Blog notes (Zhihu)
 
-- [SAO 以及小规模实验](https://zhuanlan.zhihu.com/p/2064452938018322060)
+- [SAO and small-scale experiments](https://zhuanlan.zhihu.com/p/2064452938018322060)
 - [credit-assignment is all you need](https://zhuanlan.zhihu.com/p/2064646116927344943)
 - [Notes on value-pretrain](https://zhuanlan.zhihu.com/p/2066503866091410176)
 
