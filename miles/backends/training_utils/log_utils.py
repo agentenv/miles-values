@@ -1,3 +1,4 @@
+import hashlib
 import logging
 from argparse import Namespace
 from math import isclose
@@ -386,36 +387,81 @@ def aggregate_train_losses(
     parallel_state = get_parallel_state()
     group = parallel_state.intra_dp_cp.group
 
-    # A fully masked context-parallel slice can produce no local logging
-    # records.  Every DP×CP member must still enter the same collectives;
-    # otherwise its peer hangs in the metric ALLREDUCE until NCCL aborts the
-    # entire 8-GPU island.
-    has_local = torch.tensor(
-        1 if losses_reduced else 0,
-        dtype=torch.int32,
-        device=torch.cuda.current_device(),
-    )
-    dist.all_reduce(has_local, op=dist.ReduceOp.SUM, group=group)
-    present = int(has_local.item())
-    group_size = dist.get_world_size(group=group)
-    if present == 0:
-        return {}
+    # Validate the local wire schema without raising before peers enter the
+    # distributed preflight.  The fixed-size metadata collective itself is
+    # safe even when the eventual metric payloads differ in shape.
+    keys: list[str] = []
+    payload_numel = 0
+    payload_dtype = ""
+    local_error = ""
+    for index, log_dict in enumerate(losses_reduced):
+        candidate_keys = log_dict.get("keys")
+        candidate_values = log_dict.get("values")
+        if not isinstance(candidate_keys, list) or not all(
+            isinstance(key, str) for key in candidate_keys
+        ):
+            local_error = f"microbatch {index} has invalid metric keys"
+            break
+        if not isinstance(candidate_values, torch.Tensor):
+            local_error = f"microbatch {index} has non-tensor metric values"
+            break
+        if index == 0:
+            keys = list(candidate_keys)
+            payload_numel = candidate_values.numel()
+            payload_dtype = str(candidate_values.dtype)
+        elif (
+            candidate_keys != keys
+            or candidate_values.numel() != payload_numel
+            or str(candidate_values.dtype) != payload_dtype
+        ):
+            local_error = f"microbatch {index} has a different metric wire schema"
+            break
 
-    if present != group_size:
-        candidate_keys: list[list[str] | None] = [None] * group_size
-        dist.all_gather_object(
-            candidate_keys,
-            list(losses_reduced[0]["keys"]) if losses_reduced else None,
-            group=group,
-        )
-        nonempty_keys = [item for item in candidate_keys if item is not None]
-        keys = nonempty_keys[0]
-        if any(item != keys for item in nonempty_keys[1:]):
-            raise RuntimeError(
-                f"loss metric keys differ across DP×CP ranks: {candidate_keys!r}"
-            )
+    has_local = int(bool(losses_reduced))
+    schema = bytearray(payload_dtype.encode("utf-8"))
+    schema.append(0)
+    for key in keys:
+        encoded = key.encode("utf-8")
+        schema.extend(len(encoded).to_bytes(4, byteorder="little", signed=False))
+        schema.extend(encoded)
+    digest = hashlib.blake2b(schema, digest_size=16).digest()
+    digest_lo = int.from_bytes(digest[:8], byteorder="little", signed=True)
+    digest_hi = int.from_bytes(digest[8:], byteorder="little", signed=True)
+
+    backend = dist.get_backend(group)
+    if backend == "nccl":
+        if losses_reduced and isinstance(losses_reduced[0].get("values"), torch.Tensor):
+            metadata_device = losses_reduced[0]["values"].device
+        else:
+            metadata_device = torch.device("cuda", torch.cuda.current_device())
     else:
-        keys = losses_reduced[0]["keys"]
+        metadata_device = torch.device("cpu")
+    metadata = torch.tensor(
+        [
+            has_local,
+            int(not local_error),
+            len(keys),
+            payload_numel,
+            digest_lo,
+            digest_hi,
+        ],
+        dtype=torch.int64,
+        device=metadata_device,
+    )
+    group_size = dist.get_world_size(group=group)
+    gathered_metadata = [torch.empty_like(metadata) for _ in range(group_size)]
+    dist.all_gather(gathered_metadata, metadata, group=group)
+    metadata_rows = [item.cpu().tolist() for item in gathered_metadata]
+    if any(row != metadata_rows[0] for row in metadata_rows[1:]):
+        raise RuntimeError(
+            "loss metric wire schema differs across DP×CP ranks: "
+            f"metadata={metadata_rows}; local_keys={keys!r}; "
+            f"local_error={local_error or None!r}"
+        )
+    if local_error:
+        raise RuntimeError(f"invalid local loss metric wire schema: {local_error}")
+    if not has_local:
+        return {}
 
     values = None
     for log_dict in losses_reduced:
@@ -424,12 +470,7 @@ def aggregate_train_losses(
         else:
             values += log_dict["values"]
 
-    if values is None:
-        values = torch.zeros(
-            len(keys) + 1,
-            dtype=torch.float32,
-            device=torch.cuda.current_device(),
-        )
+    assert values is not None
     assert len(keys) + 1 == values.numel(), f"Expected {len(keys) + 1} values, got {values.numel()}"
 
     dist.all_reduce(values, op=dist.ReduceOp.SUM, group=group)

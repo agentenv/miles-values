@@ -564,25 +564,29 @@ def value_loss_function(
     # aggregate_train_losses reconstructs global Var = E[X²] - E[X]² from these sums.
     # This is correct across micro-batches, DP ranks, and CP ranks, unlike local .var().
     with torch.no_grad():
-        if values.numel() > 0:
-            # Only count loss_mask=1 tokens: masked (obs/tool) tokens have
-            # return=0 but non-zero value predictions, which would pollute
-            # both Var(returns) and Var(residual).
-            local_loss_masks = get_local_response_loss_masks(
-                batch["total_lengths"],
-                batch["response_lengths"],
-                batch["loss_masks"],
-                args.qkv_format,
-                batch.get("max_seq_lens", None),
-            )
-            active = torch.cat(local_loss_masks, dim=0).to(device=values.device).bool()
-            ev_returns = returns[active]
-            ev_residual = ev_returns - values[active]
-            reported_loss["_ev_n"] = torch.tensor(float(ev_returns.numel()), device=values.device)
-            reported_loss["_ev_returns_sum"] = ev_returns.sum()
-            reported_loss["_ev_returns_sq_sum"] = ev_returns.square().sum()
-            reported_loss["_ev_residual_sum"] = ev_residual.sum()
-            reported_loss["_ev_residual_sq_sum"] = ev_residual.square().sum()
+        # Every CP rank must emit the same ordered metric schema.  A response
+        # may fall entirely in another CP slice, in which case ``values`` and
+        # ``ev_returns`` are empty here; their reductions are still well-defined
+        # zeros.  Omitting these keys on only that rank makes the subsequent
+        # NCCL collective use different payload sizes (3 versus 8 elements).
+        #
+        # Only count loss_mask=1 tokens: masked (obs/tool) tokens have return=0
+        # but non-zero value predictions, which would pollute both variances.
+        local_loss_masks = get_local_response_loss_masks(
+            batch["total_lengths"],
+            batch["response_lengths"],
+            batch["loss_masks"],
+            args.qkv_format,
+            batch.get("max_seq_lens", None),
+        )
+        active = torch.cat(local_loss_masks, dim=0).to(device=values.device).bool()
+        ev_returns = returns[active]
+        ev_residual = ev_returns - values[active]
+        reported_loss["_ev_n"] = torch.tensor(float(ev_returns.numel()), device=values.device)
+        reported_loss["_ev_returns_sum"] = ev_returns.sum()
+        reported_loss["_ev_returns_sq_sum"] = ev_returns.square().sum()
+        reported_loss["_ev_residual_sum"] = ev_residual.sum()
+        reported_loss["_ev_residual_sq_sum"] = ev_residual.square().sum()
 
     return loss, reported_loss
 

@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -240,7 +239,7 @@ def validate_data_files(manifest: dict[str, Any], island_id: int, data_template:
         raise ValidationError("island_id must be in [0, 5]")
     if data_template.count("{rollout_id}") != 1 or not data_template.startswith("/"):
         raise ValidationError("data template must be absolute with exactly one {rollout_id}")
-    for rollout_id in manifest["splits"]["train"]["rollout_ids"]:
+    for rollout_id in manifest["train_rollout_ids"]:
         path = Path(data_template.format(rollout_id=rollout_id))
         if not path.is_file():
             raise ValidationError(f"missing train replay file: {path}")
@@ -249,17 +248,18 @@ def validate_data_files(manifest: dict[str, Any], island_id: int, data_template:
 def validate_launcher(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     required = [
-        '--num-rollout "${V7_TRAIN_ROLLOUT_COUNT}"',
-        '--seq-length "${V7_SEQ_LENGTH}"',
-        '--encoder-seq-length "${V7_ENCODER_SEQ_LENGTH}"',
-        '--max-position-embeddings "${V7_MAX_POSITION_EMBEDDINGS}"',
-        '--micro-batch-size "${V7_MICRO_BATCH_SIZE}"',
+        '--start-rollout-id 0',
+        '--num-rollout "${NUM_ROLLOUT}"',
+        '--seq-length "${CONTEXT_LENGTH}"',
+        '--encoder-seq-length "${CONTEXT_LENGTH}"',
+        '--max-position-embeddings "${CONTEXT_LENGTH}"',
+        '--micro-batch-size 1',
         '--use-dynamic-global-batch-size',
-        '--save-interval "${V7_SAVE_INTERVAL}"',
-        '--save-retain-interval "${V7_SAVE_RETAIN_INTERVAL}"',
-        '--ckpt-format "${V7_CKPT_FORMAT}"',
+        '--save-interval "${SAVE_INTERVAL}"',
+        '--save-retain-interval 1000000',
+        '--ckpt-format torch_dist',
         '--grad-reduce-in-bf16',
-        '--loss-scale "${V7_LOSS_SCALE}"',
+        '--loss-scale 0.0009765625',
         '--use-precision-aware-optimizer',
         '--offload-optimizer-states',
     ]
@@ -311,56 +311,144 @@ def emit_shell(config: dict[str, Any]) -> None:
 def self_test(config_path: Path) -> None:
     config = load_json(config_path)
     validate_config(config)
-    mappings = {
-        name: [
-            {
-                "island_id": island_id,
-                "rollout_id": rollout_id,
-                "sample_count": 1,
-                "tokens": 10,
-                "attention_cost": 100,
-                "sources": [[rollout_id, island_id]],
+    rollout_ids = {
+        "train": list(range(364)),
+        "validation": list(range(364, 395)),
+    }
+    island_sample_counts = {
+        "train": [435] * 6,
+        "validation": [50, 49, 49, 49, 49, 49],
+    }
+    mappings: list[dict[str, Any]] = []
+    island_splits: dict[int, dict[str, dict[str, Any]]] = {
+        island_id: {} for island_id in range(6)
+    }
+    next_source_id = {"train": 0, "validation": 0}
+    for split_name in ("train", "validation"):
+        split_rollout_ids = rollout_ids[split_name]
+        for island_id, sample_count in enumerate(island_sample_counts[split_name]):
+            bucket_sizes = [1] * len(split_rollout_ids)
+            for index in range(sample_count - len(split_rollout_ids)):
+                bucket_sizes[index] += 1
+            for rollout_id, bucket_size in zip(split_rollout_ids, bucket_sizes, strict=True):
+                sources = []
+                for _ in range(bucket_size):
+                    source_id = next_source_id[split_name]
+                    next_source_id[split_name] += 1
+                    sources.append(
+                        {
+                            "rollout_id": source_id,
+                            "position": 0,
+                            "token_length": 10,
+                            "attention_cost": 100,
+                        }
+                    )
+                mappings.append(
+                    {
+                        "split": split_name,
+                        "island_id": island_id,
+                        "rollout_id": rollout_id,
+                        "sample_count": bucket_size,
+                        "token_sum": 10 * bucket_size,
+                        "attention_cost_sum": 100 * bucket_size,
+                        "long_sample_count": 0,
+                        "sources": sources,
+                    }
+                )
+            island_splits[island_id][split_name] = {
+                "sample_count": sample_count,
+                "token_sum": 10 * sample_count,
+                "attention_cost_sum": 100 * sample_count,
+                "min_token_length": 10,
+                "max_token_length": 10,
+                "rollout_count": len(split_rollout_ids),
+                "min_samples_per_rollout": min(bucket_sizes),
+                "max_samples_per_rollout": max(bucket_sizes),
+                "min_tokens_per_rollout": 10 * min(bucket_sizes),
+                "max_tokens_per_rollout": 10 * max(bucket_sizes),
+                "min_attention_cost_per_rollout": 100 * min(bucket_sizes),
+                "max_attention_cost_per_rollout": 100 * max(bucket_sizes),
+                "rollouts_with_multiple_long_samples": 0,
             }
-            for island_id in range(6)
-            for rollout_id in rollout_ids
-        ]
-        for name, rollout_ids in (("train", range(364)), ("validation", range(364, 395)))
+
+    verification = {
+        split_name: {
+            "source_sample_count": expected,
+            "assigned_sample_count": expected,
+            "unique_assigned_sample_count": expected,
+            "duplicate_count": 0,
+            "omission_count": 0,
+            "unexpected_count": 0,
+            "max_token_length": 10,
+            "max_sequence_length": 262144,
+            "within_max_sequence_length": True,
+            "samples_are_independent_unpacked_records": True,
+        }
+        for split_name, expected in (("train", 2610), ("validation", 295))
     }
     manifest = {
         "schema_version": 2,
-        "strategy": "attention_lpt_capacity_balanced_six_islands_v7",
-        "attention_cost": "token_length_squared",
-        "max_seq_len": 262144,
+        "dataset_version": "qwen38-value-six-islands-fresh-v7",
+        "strategy": "fixed-cardinality-lpt-by-true-token-length-squared",
+        "balancing_cost": "len(tokens)^2",
+        "sample_storage": "independent-unpacked-records",
         "num_islands": 6,
-        "microbatch_contract": {
-            "micro_batch_size": 1,
-            "dynamic_microbatch_packing": False,
-            "one_optimizer_step_per_rollout": True,
+        "max_sequence_length": 262144,
+        "long_sample_threshold": 131072,
+        "train_rollout_ids": rollout_ids["train"],
+        "validation_rollout_ids": rollout_ids["validation"],
+        "source_hashes": {},
+        "source": {
+            "root": "/self-test",
+            "file_template": "data_{rollout_id}.pt",
+            "hash_algorithm": "sha256",
+            "train": {"sample_count": 2610},
+            "validation": {"sample_count": 295},
         },
-        "splits": {
-            name: {
-                "rollout_ids": list(rollout_ids),
-                "source_samples": len(rollout_ids) * 6,
-                "attention_cost_ratio": 1.0,
-                "islands": [
-                    {"island_id": island_id, "samples": len(rollout_ids), "attention_cost": len(rollout_ids) * 100}
-                    for island_id in range(6)
-                ],
-                "mapping": mappings[name],
+        "verification": verification,
+        "balance": {
+            "train_attention_cost": {"max_over_min": 1.0},
+            "validation_attention_cost": {"max_over_min": 50 / 49},
+        },
+        "islands": [
+            {
+                "island_id": island_id,
+                "directory": f"island_{island_id}",
+                "nominal_global_batch_size": 5 if island_id == 0 else 4,
+                "train": {
+                    key: value
+                    for key, value in island_splits[island_id]["train"].items()
+                    if "rollout" not in key
+                },
+                "validation": {
+                    key: value
+                    for key, value in island_splits[island_id]["validation"].items()
+                    if "rollout" not in key
+                },
+                "train_rollout_buckets": {
+                    key: value
+                    for key, value in island_splits[island_id]["train"].items()
+                    if "rollout" in key
+                },
+                "validation_rollout_buckets": {
+                    key: value
+                    for key, value in island_splits[island_id]["validation"].items()
+                    if "rollout" in key
+                },
             }
-            for name, rollout_ids in (("train", range(364)), ("validation", range(364, 395)))
-        },
+            for island_id in range(6)
+        ],
+        "mapping": mappings,
     }
     validate_manifest(config, manifest)
-    with tempfile.TemporaryDirectory() as directory:
-        bad = json.loads(json.dumps(config))
-        bad["precision"]["accumulate_allreduce_grads_in_fp32"] = True
-        try:
-            validate_config(bad)
-        except ValidationError:
-            pass
-        else:
-            raise AssertionError("forbidden FP32 gradient accumulation was accepted")
+    bad = json.loads(json.dumps(config))
+    bad["precision"]["accumulate_allreduce_grads_in_fp32"] = True
+    try:
+        validate_config(bad)
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("forbidden FP32 gradient accumulation was accepted")
 
 
 def main() -> int:
