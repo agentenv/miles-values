@@ -384,10 +384,38 @@ def aggregate_train_losses(
         Dictionary mapping metric names to averaged values.
     """
     parallel_state = get_parallel_state()
-    if not losses_reduced:
+    group = parallel_state.intra_dp_cp.group
+
+    # A fully masked context-parallel slice can produce no local logging
+    # records.  Every DP×CP member must still enter the same collectives;
+    # otherwise its peer hangs in the metric ALLREDUCE until NCCL aborts the
+    # entire 8-GPU island.
+    has_local = torch.tensor(
+        1 if losses_reduced else 0,
+        dtype=torch.int32,
+        device=torch.cuda.current_device(),
+    )
+    dist.all_reduce(has_local, op=dist.ReduceOp.SUM, group=group)
+    present = int(has_local.item())
+    group_size = dist.get_world_size(group=group)
+    if present == 0:
         return {}
 
-    keys = losses_reduced[0]["keys"]
+    if present != group_size:
+        candidate_keys: list[list[str] | None] = [None] * group_size
+        dist.all_gather_object(
+            candidate_keys,
+            list(losses_reduced[0]["keys"]) if losses_reduced else None,
+            group=group,
+        )
+        nonempty_keys = [item for item in candidate_keys if item is not None]
+        keys = nonempty_keys[0]
+        if any(item != keys for item in nonempty_keys[1:]):
+            raise RuntimeError(
+                f"loss metric keys differ across DP×CP ranks: {candidate_keys!r}"
+            )
+    else:
+        keys = losses_reduced[0]["keys"]
 
     values = None
     for log_dict in losses_reduced:
@@ -396,13 +424,21 @@ def aggregate_train_losses(
         else:
             values += log_dict["values"]
 
+    if values is None:
+        values = torch.zeros(
+            len(keys) + 1,
+            dtype=torch.float32,
+            device=torch.cuda.current_device(),
+        )
     assert len(keys) + 1 == values.numel(), f"Expected {len(keys) + 1} values, got {values.numel()}"
 
-    dist.all_reduce(values, op=dist.ReduceOp.SUM, group=parallel_state.intra_dp_cp.group)
+    dist.all_reduce(values, op=dist.ReduceOp.SUM, group=group)
 
     loss_reduced = {}
     values = values.tolist()
     num_samples_or_tokens = values[0]
+    if num_samples_or_tokens <= 0:
+        return {}
 
     for key, value in zip(keys, values[1:], strict=False):
         loss_reduced[key] = value * parallel_state.cp.size / num_samples_or_tokens

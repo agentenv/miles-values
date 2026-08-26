@@ -24,9 +24,14 @@ async def train(args):
     actor_model, critic_model = await create_training_models(args, pgs, rollout_manager)
 
     # always update weight first so that sglang has the loaded weights from training.
-    await actor_model.update_weights()
+    # A critic-only offline value job deliberately has no actor model.  Apart
+    # from saving startup time, not materializing the unused actor frees the
+    # persistent CUDA/TMS allocation that otherwise steals several GiB from
+    # native-256K critic batches.
+    if actor_model is not None:
+        await actor_model.update_weights()
 
-    if args.check_weight_update_equal:
+    if args.check_weight_update_equal and actor_model is not None:
         await rollout_manager.check_weights.remote(action="compare")
 
     if args.eval_interval is not None and args.start_rollout_id == 0 and not args.skip_eval_before_train:
@@ -49,11 +54,15 @@ async def train(args):
                 # then actor trains using those values as external_data.
                 value_results = await critic_model.train(rollout_id, rollout_data_curr_ref)
                 if rollout_id >= args.num_critic_only_steps:
+                    if actor_model is None:
+                        raise RuntimeError("critic-only job reached an actor training step")
                     await actor_model.train(rollout_id, rollout_data_curr_ref, external_data=value_results)
             else:
                 # Separated-critic: critic and actor train concurrently, sync via NCCL.
                 critic_task = await eager_create_task(critic_model.train(rollout_id, rollout_data_curr_ref))
                 if rollout_id >= args.num_critic_only_steps:
+                    if actor_model is None:
+                        raise RuntimeError("critic-only job reached an actor training step")
                     await actor_model.train(rollout_id, rollout_data_curr_ref)
                 await critic_task
         else:
@@ -61,6 +70,7 @@ async def train(args):
 
         if should_run_periodic_action(rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout):
             if (not args.use_critic) or (rollout_id >= args.num_critic_only_steps):
+                assert actor_model is not None
                 await actor_model.save_model(
                     rollout_id,
                     force_sync=rollout_id == args.num_rollout - 1,
@@ -77,6 +87,8 @@ async def train(args):
         # expensive sync + weight-version bump entirely.
         if (rollout_id + 1) % args.update_weights_interval == 0 and rollout_id >= args.num_critic_only_steps:
             # sync generate before update weights to prevent update weight in the middle of generation
+            if actor_model is None:
+                raise RuntimeError("critic-only job reached an actor weight update")
             rollout_data_curr_ref = (await x) if (x := rollout_data_next_future) is not None else None
             rollout_data_next_future = None
             await actor_model.update_weights()

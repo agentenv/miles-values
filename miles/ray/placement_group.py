@@ -208,6 +208,36 @@ def allocate_train_group(
 
 
 async def create_training_models(args, pgs, rollout_manager):
+    critic_only_job = bool(
+        args.use_critic
+        and args.num_rollout is not None
+        and args.num_critic_only_steps >= args.num_rollout
+    )
+
+    # Offline value pretraining never executes the actor path.  Initializing
+    # an actor anyway leaves one CUDA/TMS allocation per GPU resident for the
+    # whole job (about 4.4 GiB in the Qwen3.8-27B run), which is enough to turn
+    # a legal native-256K critic batch into an OOM.  Put the critic directly on
+    # the colocated placement group and make it the sole training model.
+    if critic_only_job:
+        critic_model = allocate_train_group(
+            args=args,
+            num_nodes=args.critic_num_nodes,
+            num_gpus_per_node=args.critic_num_gpus_per_node,
+            pg=pgs["critic"],
+            role="critic",
+            with_ref=False,
+            with_opd_teacher=False,
+        )
+        start_rollout_ids = await critic_model.init()
+        assert len(set(start_rollout_ids)) == 1
+        if args.start_rollout_id is None:
+            args.start_rollout_id = start_rollout_ids[0]
+        await critic_model.set_rollout_manager(rollout_manager)
+        if args.rollout_global_dataset:
+            await rollout_manager.load.remote(args.start_rollout_id - 1)
+        return None, critic_model
+
     actor_model = allocate_train_group(
         args=args,
         num_nodes=args.actor_num_nodes,
@@ -244,12 +274,6 @@ async def create_training_models(args, pgs, rollout_manager):
     assert len(set(start_rollout_ids)) == 1
     if args.start_rollout_id is None:
         args.start_rollout_id = start_rollout_ids[0]
-
-    critic_only_job = bool(
-        args.use_critic
-        and args.num_rollout is not None
-        and args.num_critic_only_steps >= args.num_rollout
-    )
 
     if args.use_critic:
         if critic_init_task is None:
