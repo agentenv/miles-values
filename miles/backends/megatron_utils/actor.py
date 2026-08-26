@@ -1,4 +1,5 @@
 import logging
+import os
 import random
 import socket
 from argparse import Namespace
@@ -40,7 +41,6 @@ from .parallel import verify_megatron_parallel_state
 from .replay_utils import register_replay_list_moe
 from .update_weight.common import named_params_and_buffers
 from .update_weight.update_weight_from_distributed.broadcast import UpdateWeightFromDistributed
-from .update_weight.update_weight_from_distributed.p2p import UpdateWeightP2P
 from .update_weight.update_weight_from_tensor import UpdateWeightFromTensor
 
 if TYPE_CHECKING:
@@ -122,6 +122,46 @@ class MegatronTrainRayActor(TrainRayActor):
             self.args.save = self.args.critic_save
             self.args.lr = self.args.critic_lr
             self.args.lr_warmup_iters = self.args.critic_lr_warmup_iters
+            critic_tracker = (
+                os.path.join(self.args.load, "latest_checkpointed_iteration.txt")
+                if self.args.load is not None
+                else None
+            )
+            has_critic_checkpoint = critic_tracker is not None and os.path.isfile(critic_tracker)
+            real_critic_resume = (
+                has_critic_checkpoint
+                and self.args.save is not None
+                and os.path.realpath(self.args.load) == os.path.realpath(self.args.save)
+            )
+
+            if real_critic_resume:
+                if self.args.debug_disable_optimizer:
+                    raise ValueError("Real critic resume cannot use --debug-disable-optimizer.")
+                if self.args.no_save_optim:
+                    raise ValueError(
+                        "Real critic resume cannot use --no-save-optim; "
+                        "future checkpoints would not remain resumable."
+                    )
+
+                # Override fresh-actor defaults inherited from argument parsing.
+                # Standard distributed Adam can restore model, FP32 masters,
+                # moments, scheduler, and RNG without TE scaled-state loading.
+                self.args.no_load_optim = False
+                self.args.no_load_rng = False
+                self.args.finetune = False
+                logger.warning(
+                    "Full critic resume from %s: loading model, optimizer, scheduler, and RNG state.",
+                    self.args.load,
+                )
+            else:
+                # Base initialization or deliberate model-only warm start.
+                self.args.no_load_optim = True
+                self.args.no_load_rng = True
+                self.args.finetune = True
+                logger.info(
+                    "Critic model-only initialization from %s; optimizer and scheduler start fresh.",
+                    self.args.load,
+                )
         else:
             for m in all_replay_managers:
                 m.enabled = getattr(self.args, f"use_{m.name}_replay", False)
@@ -130,6 +170,18 @@ class MegatronTrainRayActor(TrainRayActor):
         self.model, self.optimizer, self.opt_param_scheduler, loaded_rollout_id = initialize_model_and_optimizer(
             args, role
         )
+
+        if args.custom_megatron_after_model_init_hook_path:
+            from miles.utils.misc import load_function
+
+            custom_after_model_init_hook = load_function(args.custom_megatron_after_model_init_hook_path)
+            custom_after_model_init_hook(
+                args,
+                role,
+                self.model,
+                self.optimizer,
+                self.opt_param_scheduler,
+            )
 
         parallel_state = get_parallel_state()
         if parallel_state.cp.size > 1:
@@ -200,6 +252,12 @@ class MegatronTrainRayActor(TrainRayActor):
             if self.args.update_weight_transfer_mode == "broadcast":
                 update_weight_cls = UpdateWeightFromDistributed
             else:
+                # Imported lazily: p2p.py needs sglang ParallelismContext /
+                # RankParallelismConfig, which newer sglang no longer exports.
+                # Only the p2p transfer mode depends on them, so keep the rest
+                # of the actor importable.
+                from .update_weight.update_weight_from_distributed.p2p import UpdateWeightP2P
+
                 update_weight_cls = UpdateWeightP2P
         self.weight_updater = update_weight_cls(
             self.args,
@@ -289,8 +347,9 @@ class MegatronTrainRayActor(TrainRayActor):
 
         was_paused = self._is_paused
         tag = "default" if is_lora_enabled(self.args) else None
-        torch_memory_saver.resume(tag=tag)
-        self._is_paused = False
+        if was_paused:
+            torch_memory_saver.resume(tag=tag)
+            self._is_paused = False
 
         # TMS resume may return zeroed-out GPU memory instead of the original
         # data (observed with LD_PRELOAD hook mode), so restore from the CPU
@@ -351,7 +410,12 @@ class MegatronTrainRayActor(TrainRayActor):
 
     def train(self, rollout_id: int, rollout_data_ref: Box, external_data=None):
         self._last_rollout_id = rollout_id
-        if self.args.offload_train:
+        all_critic_only = bool(
+            self.role == "critic"
+            and self.args.num_rollout is not None
+            and self.args.num_critic_only_steps >= self.args.num_rollout
+        )
+        if self.args.offload_train and (not all_critic_only or self._is_paused):
             self.wake_up()
 
         with timer("data_preprocess"):
@@ -368,7 +432,11 @@ class MegatronTrainRayActor(TrainRayActor):
         # Colocate-critic: each model auto-sleeps after train() so the other can
         # wake_up on the same GPUs.  sleep() refreshes the CPU backup, so the
         # weights this step produced survive the pause.
-        if getattr(self.args, "colocate_critic", False) and self.args.offload_train:
+        if (
+            getattr(self.args, "colocate_critic", False)
+            and self.args.offload_train
+            and not all_critic_only
+        ):
             del rollout_data
             self.sleep()
 
@@ -410,14 +478,24 @@ class MegatronTrainRayActor(TrainRayActor):
         for epoch in range(num_critic_epochs):
             data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
             self.args.loss_type = "value_loss"
-            train(
-                rollout_id,
-                self.model,
-                self.optimizer,
-                self.opt_param_scheduler,
-                data_iterator,
-                num_microbatches,
-            )
+            validation_start_raw = os.environ.get("MILES_OFFLINE_VALIDATION_START_ROLLOUT")
+            validation_start = int(validation_start_raw) if validation_start_raw else None
+            validation_only = validation_start is not None and rollout_id >= validation_start
+            previous_disable_optimizer = self.args.debug_disable_optimizer
+            if validation_only:
+                self.args.debug_disable_optimizer = True
+            try:
+                train(
+                    rollout_id,
+                    self.model,
+                    self.optimizer,
+                    self.opt_param_scheduler,
+                    data_iterator,
+                    num_microbatches,
+                    int(rollout_data.get("dynamic_global_batch_size", self.args.global_batch_size)),
+                )
+            finally:
+                self.args.debug_disable_optimizer = previous_disable_optimizer
 
         # Colocate-critic: return values to CPU for actor via Ray object store
         if colocate_critic:
@@ -530,6 +608,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     self.opt_param_scheduler,
                     data_iterator,
                     num_microbatches,
+                    int(rollout_data.get("dynamic_global_batch_size", self.args.global_batch_size)),
                 )
 
             self.prof.step(rollout_id=rollout_id)
@@ -564,14 +643,19 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.args.debug_rollout_only:
             return
 
-        # Colocate-critic: model already slept after train(); need to wake up.
+        # Colocate-critic normally sleeps after train(), but critic-only value
+        # pretraining deliberately leaves the critic awake.  Only resume TMS
+        # when this model was actually paused; resume() on an awake allocation
+        # aborts with "Cannot resume allocation that is not paused".
+        is_colocate_critic = getattr(self.args, "colocate_critic", False)
         colocate_critic_wake = (
-            getattr(self.args, "colocate_critic", False)
+            is_colocate_critic
             and self.args.offload_train
+            and self._is_paused
         )
         if colocate_critic_wake:
             self.wake_up()
-        elif self.args.offload_train:
+        elif self.args.offload_train and not is_colocate_critic:
             # torch dist may trigger nccl communication during saving.
             reload_process_groups()
 
@@ -592,7 +676,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
         if colocate_critic_wake:
             self.sleep()
-        elif self.args.offload_train:
+        elif self.args.offload_train and not is_colocate_critic:
             destroy_process_groups()
 
     @timer

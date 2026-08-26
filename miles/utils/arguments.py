@@ -1766,6 +1766,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=str,
                 default=None,
             )
+            parser.add_argument(
+                "--custom-megatron-after-model-init-hook-path",
+                type=str,
+                default=None,
+            )
+            parser.add_argument(
+                "--custom-megatron-after-train-step-hook-path",
+                type=str,
+                default=None,
+            )
             return parser
 
         def add_mtp_training_arguments(parser):
@@ -2205,7 +2215,8 @@ def miles_validate_args(args):
             or not os.path.exists(os.path.join(args.load, "latest_checkpointed_iteration.txt"))
         ):
             args.load = args.ref_load or args.hf_checkpoint
-        args.start_rollout_id = 0
+        if args.start_rollout_id is None:
+            args.start_rollout_id = 0
     else:
         if (
             args.load is None
@@ -2218,7 +2229,8 @@ def miles_validate_args(args):
             args.load = args.ref_load
             if args.ref_ckpt_step is not None:
                 args.ckpt_step = args.ref_ckpt_step
-            args.start_rollout_id = 0
+            if args.start_rollout_id is None:
+                args.start_rollout_id = 0
 
     if args.eval_interval is not None:
         assert args.eval_datasets, "Evaluation datasets must be configured when eval_interval is set."
@@ -2356,9 +2368,12 @@ def miles_validate_args(args):
             args.offload_train = True
         if args.offload_rollout is None:
             args.offload_rollout = True
-        if args.sglang_enforce_piecewise_cuda_graph:
+        # These two flags are reflected from sglang ServerArgs and do not exist
+        # in newer sglang (piecewise cuda graph args were renamed to
+        # cuda_graph_*). Guard with getattr so this fork runs on both.
+        if getattr(args, "sglang_enforce_piecewise_cuda_graph", False):
             logger.warning("Warning: colocate mode with --sglang-enforce-piecewise-cuda-graph may trigger NVLS OOM.")
-        if not args.sglang_disable_piecewise_cuda_graph:
+        if hasattr(args, "sglang_disable_piecewise_cuda_graph") and not args.sglang_disable_piecewise_cuda_graph:
             args.sglang_disable_piecewise_cuda_graph = True
             logger.info(
                 "Colocate mode: defaulting --sglang-disable-piecewise-cuda-graph to avoid NVLS OOM. "

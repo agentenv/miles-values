@@ -142,7 +142,9 @@ class RolloutManager:
     async def _get_rollout_data(self, rollout_id):
         if self.args.load_debug_rollout_data:
             data = load_debug_rollout_data(self.args, rollout_id=rollout_id)
-            metadata = {}  # save/load metadata into debug rollout data as well
+            data, metadata = postprocess_rollout_data(
+                self.args, data, train_parallel_config=self.train_parallel_config
+            )
             metrics = None
         else:
             if self.use_experimental_refactor:

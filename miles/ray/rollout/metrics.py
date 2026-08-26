@@ -149,13 +149,22 @@ def _compute_zero_std_metrics(args, all_samples: list[Sample]):
         return {}
 
     def _is_zero_std(samples: list[Sample]):
+        # miles-sao: skip None rewards. An episode whose token trace was lost
+        # (e.g. its bridge died) reports reward=None; one such sample must not
+        # crash the whole rollout with round(None).
         rewards = [sample.get_reward_value(args) for sample in samples]
+        if any(r is None for r in rewards):
+            return False
         return len(rewards) == 0 or all(rewards[0] == r for r in rewards)
 
     all_sample_groups = group_by(all_samples, lambda s: s.group_index)
     interesting_sample_groups = [g for g in all_sample_groups.values() if _is_zero_std(g)]
 
-    interesting_rewards = [str(round(g[0].get_reward_value(args), 1)) for g in interesting_sample_groups]
+    interesting_rewards = [
+        str(round(g[0].get_reward_value(args), 1))
+        for g in interesting_sample_groups
+        if g[0].get_reward_value(args) is not None
+    ]
 
     counts = {reward: len(items) for reward, items in group_by(interesting_rewards).items()}
     log_dict = {f"zero_std/count_{reward}": count for reward, count in counts.items()}

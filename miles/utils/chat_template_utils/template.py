@@ -151,6 +151,53 @@ def _normalize_value(value: Any) -> Any:
     return value
 
 
+def _normalize_content(value: Any) -> Any:
+    """Canonicalize OpenAI text content parts to their rendered string."""
+    value = _normalize_value(value)
+    if not isinstance(value, list):
+        return value
+
+    if not all(
+        isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+        for part in value
+    ):
+        return value
+    return _normalize_value("".join(part["text"] for part in value))
+
+
+def _normalize_tool_calls(value: Any) -> Any:
+    """Canonicalize calls to the function name and arguments rendered by templates.
+
+    Response metadata such as ``id``, ``index`` and ``type`` may be added,
+    changed, or omitted when a client reconstructs assistant history.  It
+    does not affect assistant tool-call tokens.  JSON-string arguments are
+    parsed when valid so they compare equal to the equivalent object form.
+    """
+    value = _normalize_value(value)
+    if not isinstance(value, list):
+        return value
+
+    normalized = []
+    for tool_call in value:
+        if not isinstance(tool_call, dict):
+            normalized.append(tool_call)
+            continue
+
+        function = tool_call.get("function")
+        if not isinstance(function, dict):
+            normalized.append(function)
+            continue
+
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                pass
+        normalized.append({"name": function.get("name"), "arguments": arguments})
+    return normalized
+
+
 def message_matches(stored: dict[str, Any], new: dict[str, Any]) -> bool:
     """Compare only the fields that affect chat-template tokenization.
 
@@ -160,7 +207,13 @@ def message_matches(stored: dict[str, Any], new: dict[str, Any]) -> bool:
     templates actually read: role, content, reasoning_content, tool_calls.
     """
     for key in _TEMPLATE_RELEVANT_KEYS:
-        if _normalize_value(stored.get(key)) != _normalize_value(new.get(key)):
+        if key == "content":
+            normalize = _normalize_content
+        elif key == "tool_calls":
+            normalize = _normalize_tool_calls
+        else:
+            normalize = _normalize_value
+        if normalize(stored.get(key)) != normalize(new.get(key)):
             return False
     return True
 

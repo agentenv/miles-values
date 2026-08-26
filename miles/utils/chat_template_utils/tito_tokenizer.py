@@ -87,6 +87,36 @@ def _build_dummy_assistant(tool_responses: list[dict[str, Any]]) -> dict[str, An
 # TODO: split different model's TITO tokenizer into different files
 
 
+def _merge_system_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse system/developer turns into one leading system message.
+
+    # miles-sao: merge system turns
+    Qwen3.8's template raises on any system message that is not the first one,
+    and Codex produces two (from `instructions` plus a `developer` item). The
+    same merge is applied in the LiteLLM bridge so both renderings agree.
+    """
+    sys_idx = [
+        i for i, m in enumerate(messages)
+        if (m.get("role") if isinstance(m, dict) else None) in ("system", "developer")
+    ]
+    if len(sys_idx) < 2 and (not sys_idx or sys_idx[0] == 0):
+        return messages
+
+    def _text(m):
+        c = m.get("content")
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):
+            return "\n".join(
+                (p.get("text") or "") if isinstance(p, dict) else str(p) for p in c
+            )
+        return "" if c is None else str(c)
+
+    merged = "\n\n".join(t for t in (_text(messages[i]) for i in sys_idx) if t)
+    rest = [m for i, m in enumerate(messages) if i not in set(sys_idx)]
+    return [{"role": "system", "content": merged}] + rest
+
+
 class TITOTokenizer:
     """Incremental tokenization and prefix merging for appended non-assistant turns."""
 
@@ -135,6 +165,7 @@ class TITOTokenizer:
         tools: list[dict[str, Any]] | None = None,
         tokenize: bool = False,
     ) -> str | list[int]:
+        messages = _merge_system_turns(messages)
         return apply_chat_template(
             messages,
             tokenizer=self.tokenizer,

@@ -135,17 +135,29 @@ def add_sglang_arguments(parser):
 
 def validate_args(args):
     args.sglang_tp_size = args.rollout_num_gpus_per_engine
-    args.sglang_dp_size = args.sglang_data_parallel_size
-    args.sglang_pp_size = args.sglang_pipeline_parallel_size
-    args.sglang_ep_size = args.sglang_expert_parallel_size
-    if hasattr(args, "sglang_attention_context_parallel_size"):
-        args.sglang_attn_cp_size = args.sglang_attention_context_parallel_size
+    # Newer sglang ServerArgs uses the short names (dp_size/pp_size/ep_size)
+    # directly, so these long-form aliases may not be reflected onto args.
+    # Copy only when the long form exists; otherwise the short name is already
+    # set by the reflection in add_sglang_arguments.
+    for _short, _long in (
+        ("sglang_dp_size", "sglang_data_parallel_size"),
+        ("sglang_pp_size", "sglang_pipeline_parallel_size"),
+        ("sglang_ep_size", "sglang_expert_parallel_size"),
+        ("sglang_attn_cp_size", "sglang_attention_context_parallel_size"),
+    ):
+        if hasattr(args, _long):
+            setattr(args, _short, getattr(args, _long))
+        elif not hasattr(args, _short):
+            setattr(args, _short, 1)
 
     if args.true_on_policy_mode:
         args.sglang_enable_deterministic_inference = True
 
     if getattr(args, "recompute_logprobs_via_prefill", False):
-        args.sglang_enable_prefill_only_deterministic_inference = True
+        # prefill-only deterministic inference was folded into the general flag
+        # in newer sglang; only set it when this sglang still exposes it.
+        if hasattr(args, "sglang_enable_prefill_only_deterministic_inference"):
+            args.sglang_enable_prefill_only_deterministic_inference = True
         args.sglang_enable_deterministic_inference = True
 
     if args.sglang_dp_size > 1:

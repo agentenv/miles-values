@@ -567,14 +567,28 @@ class SGLangEngine(RayActor):
         If you encounter issues, ensure your model is loaded on GPU devices rather than CPU.
         """
 
-        return self._make_request(
-            "post_process_weights",
-            {
-                "restore_weights_before_load": restore_weights_before_load,
-                "post_process_quantization": post_process_quantization,
-                "post_load_weights": post_load_weights,
-            },
-        )
+        try:
+            return self._make_request(
+                "post_process_weights",
+                {
+                    "restore_weights_before_load": restore_weights_before_load,
+                    "post_process_quantization": post_process_quantization,
+                    "post_load_weights": post_load_weights,
+                },
+            )
+        except requests.exceptions.HTTPError as e:
+            # /post_process_weights is a miles-specific sglang endpoint that only
+            # matters for quantized (int4/fp4/Marlin) rollout weights and for the
+            # p2p transfer mode. Upstream sglang builds do not expose it; for
+            # bf16 colocate training there is nothing to post-process, so treat a
+            # 404 as a no-op instead of failing the weight sync.
+            if e.response is not None and e.response.status_code == 404:
+                logger.warning(
+                    "sglang server has no /post_process_weights endpoint; skipping "
+                    "(expected for unquantized bf16 weight sync on upstream sglang)."
+                )
+                return None
+            raise
 
     def update_weight_version(self, weight_version: str):
         return self._make_request(

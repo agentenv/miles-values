@@ -20,6 +20,47 @@ from miles.utils.processing_utils import load_tokenizer
 logger = logging.getLogger(__name__)
 
 
+def _fake_stream_response(response: dict):
+    """Replay a finished chat completion as a minimal SSE stream.
+
+    # miles-sao: fake-stream traced completions
+    Two chunks (content+tool_calls delta, then finish_reason) plus [DONE] is
+    the smallest sequence OpenAI-compatible stream parsers accept.
+    """
+    import json as _json
+
+    from starlette.responses import Response as _Resp
+
+    choice = (response.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    base = {
+        "id": response.get("id", "chatcmpl-fake"),
+        "object": "chat.completion.chunk",
+        "created": response.get("created", 0),
+        "model": response.get("model", ""),
+    }
+    delta = {"role": "assistant", "content": msg.get("content") or ""}
+    if msg.get("reasoning_content"):
+        delta["reasoning_content"] = msg["reasoning_content"]
+    if msg.get("tool_calls"):
+        delta["tool_calls"] = [
+            {**tc, "index": i} for i, tc in enumerate(msg["tool_calls"])
+        ]
+    first = dict(base, choices=[{"index": 0, "delta": delta, "finish_reason": None}])
+    last = dict(
+        base,
+        choices=[{"index": 0, "delta": {}, "finish_reason": choice.get("finish_reason", "stop")}],
+    )
+    chunks = [first, last]
+    # Usage must be its own chunk with empty choices (per the OpenAI stream
+    # spec); attaching it to the finish chunk makes LiteLLM drop it and Codex
+    # sees input_tokens: 0, blinding its context manager.
+    if response.get("usage") is not None:
+        chunks.append(dict(base, choices=[], usage=response["usage"]))
+    body = "".join(f"data: {_json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+    return _Resp(content=body, media_type="text/event-stream")
+
+
 def setup_session_routes(app, backend, args):
     hf_checkpoint = getattr(args, "hf_checkpoint", None)
     if not hf_checkpoint:
@@ -152,6 +193,13 @@ def setup_session_routes(app, backend, args):
                 # Must be False so stop-token text is trimmed from assistant
                 # message content; token IDs are still taken from logprobs below.
                 request_body["no_stop_trim"] = False
+                # miles-sao: fake-stream traced completions. sglang rejects
+                # return_meta_info (which token capture requires) together with
+                # stream=true, and Codex always streams. Proxy non-streaming;
+                # the tail of this handler replays the result as SSE when the
+                # client asked for a stream.
+                client_wants_stream = bool(request_body.pop("stream", False))
+                request_body.pop("stream_options", None)
 
                 request_messages = request_body.get("messages", [])
                 prompt_token_ids = session.prepare_pretokenized(
@@ -241,6 +289,8 @@ def setup_session_routes(app, backend, args):
                 session.append_record(record)
             # --- lock released here ---
 
+            if client_wants_stream:
+                return _fake_stream_response(response)
             return backend.build_proxy_response(result)
         finally:
             _inflight_chat["count"] -= 1

@@ -448,6 +448,14 @@ def _compute_explained_variance_from_stats(
     else:
         loss_reduced["value_explained_variance"] = 0.0
 
+    # Keep public sufficient statistics so held-out EV can be aggregated
+    # exactly across multiple replay batches instead of averaging batch EVs.
+    loss_reduced["value_ev_n"] = n
+    loss_reduced["value_returns_sum"] = ret_sum
+    loss_reduced["value_returns_sq_sum"] = ret_sq
+    loss_reduced["value_residual_sum"] = res_sum
+    loss_reduced["value_residual_sq_sum"] = res_sq
+
     for k in ev_keys:
         del loss_reduced[k]
 

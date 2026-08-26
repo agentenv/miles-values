@@ -14,6 +14,7 @@ from megatron.core.distributed import finalize_model_grads
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt import GPTModel
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.muon import get_megatron_muon_optimizer
 from megatron.core.optimizer.optimizer import MegatronOptimizer
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
@@ -347,6 +348,7 @@ def train_one_step(
     optimizer: MegatronOptimizer | None,
     opt_param_scheduler: OptimizerParamScheduler | None,
     num_microbatches: int,
+    scheduler_increment: int,
 ) -> tuple[dict[str, float], float]:
     """Execute a single pipeline-parallel training step.
 
@@ -370,20 +372,37 @@ def train_one_step(
     dumper_phase_util = DumperMegatronUtil(args, model, DumperPhase.FWD_BWD)
     disable_optimizer = args.debug_disable_optimizer or optimizer is None
 
-    # Set grad to zero.
-    for model_chunk in model:
-        model_chunk.zero_grad_buffer()
-    if not disable_optimizer:
-        optimizer.zero_grad()
-
     if args.custom_megatron_before_train_step_hook_path:
         from miles.utils.misc import load_function
 
         custom_before_train_step_hook = load_function(args.custom_megatron_before_train_step_hook_path)
         custom_before_train_step_hook(args, rollout_id, step_id, model, optimizer, opt_param_scheduler)
 
+    # The before-step hook may install authoritative model/master weights.
+    # Start the normal optimizer-state D2H lifecycle only after it returns.
+    if args.offload_optimizer_states and not disable_optimizer:
+        for optim_instance in optimizer.chained_optimizers:
+            if isinstance(optim_instance, DistributedOptimizer):
+                optim_instance.offload_states()
+
+    # Set grad to zero.
+    for model_chunk in model:
+        model_chunk.zero_grad_buffer()
+    if not disable_optimizer:
+        optimizer.zero_grad()
+
+    # D2H was started before zero_grad so it can overlap with the reset. Free
+    # the GPU copies before forward, matching Megatron's train_step lifecycle.
+    if args.offload_optimizer_states and not disable_optimizer:
+        for optim_instance in optimizer.chained_optimizers:
+            if isinstance(optim_instance, DistributedOptimizer):
+                optim_instance.release_offloaded_gpu_states()
+
+    primary_data_iterator = data_iterator[0]
+    supervised_tokens = 0
+
     @dumper_phase_util.wrap_forward_step
-    def forward_step(data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False) -> tuple[
+    def forward_step(current_data_iterator: DataIterator, model: GPTModel, return_schedule_plan: bool = False) -> tuple[
         torch.Tensor,
         Callable[[torch.Tensor], tuple[torch.Tensor, int, dict[str, torch.Tensor | list[str]]]],
     ]:
@@ -401,7 +420,7 @@ def train_one_step(
 
         # Get the batch.
         batch = get_batch(
-            data_iterator,
+            current_data_iterator,
             [
                 "tokens",
                 "multimodal_train_inputs",
@@ -422,6 +441,15 @@ def train_one_step(
             args.qkv_format,
             allgather_cp=args.allgather_cp,
         )
+
+        # Every TP/CP rank sees the same original masks. Count them locally
+        # exactly once (the first iterator is the canonical VPP iterator),
+        # before get_batch's padded/CP-sliced full_loss_masks are used.
+        nonlocal supervised_tokens
+        if current_data_iterator is primary_data_iterator:
+            # Keep the running total on-device; synchronizing once at the
+            # after-step boundary avoids a GPU stall for every microbatch.
+            supervised_tokens += sum(loss_mask.sum() for loss_mask in batch["loss_masks"])
 
         from miles.utils.replay_base import all_replay_managers
 
@@ -506,7 +534,22 @@ def train_one_step(
 
         # Update learning rate.
         assert update_successful
-        opt_param_scheduler.step(increment=args.global_batch_size)
+        opt_param_scheduler.step(increment=scheduler_increment)
+
+        if args.custom_megatron_after_train_step_hook_path:
+            from miles.utils.misc import load_function
+
+            supervised_tokens = supervised_tokens.item()
+            custom_after_train_step_hook = load_function(args.custom_megatron_after_train_step_hook_path)
+            custom_after_train_step_hook(
+                args,
+                rollout_id,
+                step_id,
+                model,
+                optimizer,
+                opt_param_scheduler,
+                supervised_tokens,
+            )
 
     # release grad
     for model_chunk in model:
@@ -536,6 +579,7 @@ def train(
     opt_param_scheduler: OptimizerParamScheduler | None,
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
+    scheduler_increment: int,
 ) -> None:
     """Run training over a rollout consisting of multiple steps.
 
@@ -582,6 +626,21 @@ def train(
         if len(model) == 1:
             config.param_sync_func = config.param_sync_func[0]
     config.finalize_model_grads_func = finalize_model_grads_with_empty_cache
+    if args.offload_optimizer_states and not disable_optimizer:
+        base_finalize_model_grads_func = config.finalize_model_grads_func
+
+        def finalize_model_grads_with_state_reload(*fmg_args, **fmg_kwargs):
+            # Finalize gradients (including the low-memory cache clear) before
+            # restoring optimizer state.  At native 256K context, starting the
+            # 30+ GiB/rank H2D restore while backward temporaries are still
+            # resident can exhaust HBM before the cache-clear path runs.
+            result = base_finalize_model_grads_func(*fmg_args, **fmg_kwargs)
+            for optim_instance in optimizer.chained_optimizers:
+                if isinstance(optim_instance, DistributedOptimizer):
+                    optim_instance.reload_offloaded_states()
+            return result
+
+        config.finalize_model_grads_func = finalize_model_grads_with_state_reload
 
     pre_hook_enabled = False
 
@@ -631,6 +690,7 @@ def train(
             optimizer,
             opt_param_scheduler,
             num_microbatches[step_id],
+            scheduler_increment,
         )
 
         if step_id == 0:
@@ -843,7 +903,9 @@ def initialize_model_and_optimizer(
 
     check_model_hashes(args, model, iteration)
 
-    if opt_param_scheduler is not None:
+    # A full checkpoint restore already restores scheduler.num_steps. Advance
+    # manually only for model-only loading, otherwise resume double-steps LR.
+    if opt_param_scheduler is not None and args.no_load_optim:
         opt_param_scheduler.step(increment=iteration * args.global_batch_size)
 
     return model, optimizer, opt_param_scheduler, iteration

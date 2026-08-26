@@ -66,10 +66,22 @@ class RayTrainGroup:
         if self.args.offload_train and self.args.train_backend == "megatron":
             import torch_memory_saver
 
-            dynlib_path = os.path.join(
-                os.path.dirname(os.path.dirname(torch_memory_saver.__file__)),
-                "torch_memory_saver_hook_mode_preload.abi3.so",
-            )
+            # Newer torch_memory_saver ships CUDA-suffixed hook libs
+            # (…_preload_cu13.abi3.so). Accept the unsuffixed legacy name first,
+            # then fall back to any preload variant in the same directory.
+            import glob as _glob
+
+            _pkg_root = os.path.dirname(os.path.dirname(torch_memory_saver.__file__))
+            dynlib_path = os.path.join(_pkg_root, "torch_memory_saver_hook_mode_preload.abi3.so")
+            if not os.path.exists(dynlib_path):
+                _candidates = sorted(
+                    _glob.glob(os.path.join(_pkg_root, "torch_memory_saver_hook_mode_preload*.so"))
+                )
+                assert _candidates, (
+                    f"No torch_memory_saver preload hook lib found in {_pkg_root}. "
+                    "Expected torch_memory_saver_hook_mode_preload*.so"
+                )
+                dynlib_path = _candidates[-1]
             assert os.path.exists(dynlib_path), f"LD_PRELOAD so file {dynlib_path} does not exist."
 
             env_vars["LD_PRELOAD"] = dynlib_path

@@ -1,9 +1,13 @@
 import logging
+import os
 import socket
 
 import ray
 from ray.util.placement_group import placement_group
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+from ray.util.scheduling_strategies import (
+    NodeAffinitySchedulingStrategy,
+    PlacementGroupSchedulingStrategy,
+)
 
 from miles.utils.async_utils import eager_create_task
 
@@ -22,6 +26,18 @@ class InfoActor:
 
 def sort_key(x):
     index, node_identifier, gpu_id = x
+    configured_order = [
+        item.strip() for item in os.environ.get("MILES_NODE_ORDER", "").split(",") if item.strip()
+    ]
+    if configured_order:
+        try:
+            node_rank = configured_order.index(node_identifier)
+        except ValueError as exc:
+            raise ValueError(
+                f"Ray node {node_identifier!r} is absent from MILES_NODE_ORDER={configured_order!r}"
+            ) from exc
+        return (0, node_rank, gpu_id)
+
     # Sort by node IP number and then by GPU ID
     try:
         # try to parse it as an IP address.
@@ -38,13 +54,46 @@ def sort_key(x):
             # representation that allows for sorting.
             node_ip_parts = [ord(c) for c in node_identifier]
 
-    return (node_ip_parts, gpu_id)
+    return (1, node_ip_parts, gpu_id)
+
+
+def _resolve_target_node():
+    """Resolve an optional hard Ray node target for node-local workloads."""
+
+    requested = os.environ.get("MILES_RAY_TARGET_NODE_IP")
+    if not requested:
+        return None
+    if not ray.is_initialized():
+        ray.init(address="auto")
+    target_ip = ray.util.get_node_ip_address() if requested == "current" else requested
+    matches = [
+        node
+        for node in ray.nodes()
+        if node.get("Alive") and node.get("NodeManagerAddress") == target_ip
+    ]
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"MILES_RAY_TARGET_NODE_IP={requested!r} resolved to {len(matches)} "
+            f"alive Ray nodes for {target_ip!r}"
+        )
+    return target_ip, matches[0]["NodeID"]
 
 
 def _create_placement_group(num_gpus):
     """Create a placement group with the specified number of GPUs."""
     bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
-    pg = placement_group(bundles, strategy="PACK")
+    target = _resolve_target_node()
+    if target is None:
+        pg = placement_group(bundles, strategy="PACK")
+    else:
+        _, target_node_id = target
+        pg = placement_group(
+            bundles,
+            strategy="STRICT_PACK",
+            bundle_label_selector=[
+                {"ray.io/node-id": target_node_id} for _ in bundles
+            ],
+        )
     num_bundles = len(bundles)
 
     ray.get(pg.ready())
@@ -62,6 +111,15 @@ def _create_placement_group(num_gpus):
     gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors])
     for actor in info_actors:
         ray.kill(actor)
+
+    if target is not None:
+        target_ip, _ = target
+        observed_ips = {node_ip for node_ip, _ in gpu_ids}
+        if observed_ips != {target_ip}:
+            raise RuntimeError(
+                f"placement group expected only on {target_ip}, but bundles "
+                f"landed on {sorted(observed_ips)}"
+            )
 
     bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
     sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
@@ -168,9 +226,18 @@ async def create_training_models(args, pgs, rollout_manager):
             role="critic",
             with_ref=False,
         )
-        critic_init_task = await eager_create_task(critic_model.init())
     else:
         critic_model = None
+
+    # With colocate_critic the two models share GPUs and each sleep()s at the
+    # end of its own init(), so initializing them concurrently makes their
+    # peaks coincide. That is fine for small policies but OOMs a large one
+    # (a 27B actor + 27B critic peak at ~60-85GB each on an H200). Serialize:
+    # let the actor finish and offload, then bring the critic up.
+    serialize_init = args.use_critic and getattr(args, "colocate_critic", False)
+    critic_init_task = None
+    if args.use_critic and not serialize_init:
+        critic_init_task = await eager_create_task(critic_model.init())
 
     start_rollout_ids = await actor_model.init()
 
@@ -178,14 +245,29 @@ async def create_training_models(args, pgs, rollout_manager):
     if args.start_rollout_id is None:
         args.start_rollout_id = start_rollout_ids[0]
 
+    critic_only_job = bool(
+        args.use_critic
+        and args.num_rollout is not None
+        and args.num_critic_only_steps >= args.num_rollout
+    )
+
     if args.use_critic:
-        await critic_init_task
-        if not getattr(args, "colocate_critic", False):
+        if critic_init_task is None:
+            await critic_model.init()
+        else:
+            await critic_init_task
+        if not getattr(args, "colocate_critic", False) and not critic_only_job:
             # Separated-critic: create NCCL groups for actor↔critic value sync.
             # Colocate-critic exchanges values via Ray object store instead.
             await actor_model.connect(critic_model)
 
-    await actor_model.set_rollout_manager(rollout_manager)
+    # An all-critic-only offline job never sends replay data to the actor. Let
+    # the critic register its own DP size so actor and critic may intentionally
+    # use different node counts (for example actor DP1 + critic DP4).
+    if critic_only_job:
+        await critic_model.set_rollout_manager(rollout_manager)
+    else:
+        await actor_model.set_rollout_manager(rollout_manager)
     if args.rollout_global_dataset:
         await rollout_manager.load.remote(args.start_rollout_id - 1)
 
@@ -193,8 +275,23 @@ async def create_training_models(args, pgs, rollout_manager):
 
 
 def create_rollout_manager(args, pg):
+    target = _resolve_target_node()
+    if target is not None:
+        _, target_node_id = target
+        scheduling_options = {
+            "scheduling_strategy": NodeAffinitySchedulingStrategy(
+                node_id=target_node_id,
+                soft=False,
+            )
+        }
+    elif args.pin_rollout_manager_to_head:
+        scheduling_options = compute_ray_pin_head_options()
+    else:
+        scheduling_options = {}
     rollout_manager = RolloutManager.options(
-        num_cpus=1, num_gpus=0, **(compute_ray_pin_head_options() if args.pin_rollout_manager_to_head else {})
+        num_cpus=1,
+        num_gpus=0,
+        **scheduling_options,
     ).remote(args, pg)
 
     # calculate num_rollout from num_epoch

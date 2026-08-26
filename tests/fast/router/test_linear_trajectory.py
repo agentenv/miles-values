@@ -614,8 +614,13 @@ class TestRollback:
 
         # Diverge at user message (index 1) - only sys matched, no assistant
         bad_msgs = [SYS_MSG, {"role": "user", "content": "different question"}]
-        with pytest.raises(MessageValidationError, match="rollback failed.*no assistant"):
+        with pytest.raises(MessageValidationError, match="rollback failed.*no assistant") as exc_info:
             session.prepare_pretokenized(bad_msgs, tito_tokenizer=registry.tito_tokenizer)
+
+        error = str(exc_info.value)
+        assert "mismatch at index 1" in error
+        assert f"stored={USER_MSG!r}" in error
+        assert f"request={bad_msgs[1]!r}" in error
 
     def test_rollback_records_truncated(self, registry: SessionRegistry):
         """Records are truncated in sync with trajectory_token_ids on rollback."""

@@ -28,7 +28,7 @@ from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 from transformers import AutoTokenizer
 
 from miles.utils.chat_template_utils import TITOTokenizerType, get_tito_tokenizer, resolve_fixed_chat_template
-from miles.utils.chat_template_utils.template import apply_chat_template
+from miles.utils.chat_template_utils.template import apply_chat_template, message_matches
 from miles.utils.processing_utils import load_tokenizer
 from miles.utils.test_utils.chat_template_verify import (
     CaseSpec,
@@ -264,6 +264,91 @@ class TestAlignWithSGLang:
         tokenizer = _get_tokenizer(model_id)
         chat_template = _load_fixed_or_none(fixed_tito)
         _assert_aligned(tokenizer, case, kwargs, chat_template)
+
+    def test_message_match_parses_json_string_tool_arguments(self):
+        stored = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "London", "units": "celsius"}',
+                    },
+                }
+            ],
+        }
+        reconstructed = copy.deepcopy(stored)
+        reconstructed["tool_calls"][0]["function"]["arguments"] = {
+            "units": "celsius",
+            "city": "London",
+        }
+
+        assert message_matches(stored, reconstructed)
+
+    def test_message_match_normalizes_openai_text_content_parts(self):
+        text = "Inspect the repository before making changes."
+        stored = {"role": "assistant", "content": text}
+        reconstructed = {
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
+        }
+
+        assert message_matches(stored, reconstructed)
+
+    @pytest.mark.parametrize(
+        "response_fields",
+        [
+            {},
+            {"id": "different-call", "index": 7, "type": "different-type"},
+        ],
+        ids=["missing", "differing"],
+    )
+    def test_message_match_ignores_tool_call_response_fields(self, response_fields):
+        function = {"name": "exec_command", "arguments": {"cmd": "ls -la /app"}}
+        stored = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_153c100172014c628ae973aa",
+                    "index": 0,
+                    "type": "function",
+                    "function": function,
+                }
+            ],
+        }
+        reconstructed = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": copy.deepcopy(function), **response_fields}],
+        }
+
+        assert message_matches(stored, reconstructed)
+
+    @pytest.mark.parametrize(
+        "function",
+        [
+            {"name": "different_function", "arguments": {"cmd": "ls -la /app"}},
+            {"name": "exec_command", "arguments": {"cmd": "pwd"}},
+        ],
+        ids=["name", "arguments"],
+    )
+    def test_message_match_compares_tool_function_content(self, function):
+        stored = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"function": {"name": "exec_command", "arguments": {"cmd": "ls -la /app"}}}
+            ],
+        }
+        reconstructed = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"function": function}],
+        }
+
+        assert not message_matches(stored, reconstructed)
 
     @pytest.mark.parametrize("model_id, fixed_tito", _per_model_params())
     def test_json_string_arguments(self, model_id, fixed_tito):

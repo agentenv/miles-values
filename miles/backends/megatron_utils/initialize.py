@@ -69,8 +69,9 @@ def init(args):
 
     set_parallel_state(create_megatron_parallel_state())
 
-    # https://github.com/NVIDIA/Megatron-LM/issues/1563
-    assert np.__version__.startswith("1."), "Megatron does not support numpy 2.x"
+    # https://github.com/NVIDIA/Megatron-LM/issues/1563 - the np.product removal
+    # that motivated this assert is fixed in our Megatron (uses np.prod), and
+    # upstream miles dropped the assert. Image ships numpy 2.3.5.
 
     # Random seeds for reproducibility.
     if args.rank == 0:

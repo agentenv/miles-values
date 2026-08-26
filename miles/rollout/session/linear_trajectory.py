@@ -192,6 +192,13 @@ class LinearTrajectory:
         if match_len >= len(stored):
             return
 
+        stored_mismatch = stored[match_len] if match_len < len(stored) else "<missing>"
+        request_mismatch = request_messages[match_len] if match_len < len(request_messages) else "<missing>"
+        mismatch_detail = (
+            f"mismatch at index {match_len}: "
+            f"stored={stored_mismatch!r}, request={request_mismatch!r}"
+        )
+
         # Find the last assistant message within the matched prefix.
         rollback_msg_end = None
         checkpoint_index = -1
@@ -206,7 +213,7 @@ class LinearTrajectory:
             raise MessageValidationError(
                 f"rollback failed: no assistant message found in the first "
                 f"{match_len} matched messages (stored has {len(stored)} messages, "
-                f"request has {len(request_messages)} messages)"
+                f"request has {len(request_messages)} messages); {mismatch_detail}"
             )
 
         discard_count = self.num_assistant - (checkpoint_index + 1)
@@ -215,7 +222,7 @@ class LinearTrajectory:
                 f"rollback failed: discard_count={discard_count} exceeds "
                 f"max_assistant_rollback_steps={MAX_ASSISTANT_ROLLBACK_STEPS} "
                 f"(stored has {len(stored)} messages, "
-                f"request has {len(request_messages)} messages)"
+                f"request has {len(request_messages)} messages); {mismatch_detail}"
             )
 
         logger.info(
