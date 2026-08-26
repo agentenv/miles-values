@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "run_tag": "qwen38-value-six-islands-prod-20260826-v7",
+  "context": {
+    "seq_length": 262144,
+    "encoder_seq_length": 262144,
+    "max_position_embeddings": 262144
+  },
+  "topology": {
+    "num_islands": 6,
+    "gpus_per_island": 8,
+    "tensor_parallel": 4,
+    "pipeline_parallel": 1,
+    "context_parallel": 2,
+    "data_parallel": 1,
+    "micro_batch_size": 1
+  },
+  "data": {
+    "attention_cost": "token_length_squared",
+    "expected_train_samples": 2610,
+    "expected_validation_samples": 295,
+    "long_sample_threshold": 131072,
+    "train_rollout_count": 364,
+    "validation_rollout_count": 31,
+    "validation_start_rollout": 364,
+    "one_optimizer_step_per_rollout": true,
+    "dynamic_microbatch_packing": false,
+    "nominal_global_batch_size_by_island": [5, 4, 4, 4, 4, 4],
+    "max_train_attention_cost_ratio": 1.05
+  },
+  "checkpoint": {
+    "save_interval_learner_steps": 15,
+    "save_retain_interval": 1000000,
+    "format": "torch_dist",
+    "fully_parallel_save": true,
+    "save_optimizer": true,
+    "async_save": false,
+    "node_local_root": "/data/local-runs/qwen38-value-six-islands-prod-20260826-v7",
+    "minimum_free_bytes": 429496729600
+  },
+  "learner_budget_steps": 364,
+  "precision": {
+    "grad_reduce_in_bf16": true,
+    "loss_scale": 0.0009765625,
+    "use_precision_aware_optimizer": true,
+    "offload_optimizer_states": true,
+    "accumulate_allreduce_grads_in_fp32": false
+  },
+  "optimizer": {
+    "critic_lr": 1e-6,
+    "critic_lr_warmup_iters": 5,
+    "lr_decay_style": "cosine",
+    "lr_decay_iters": 105,
+    "min_lr": 1e-7,
+    "weight_decay": 0.1,
+    "adam_beta1": 0.9,
+    "adam_beta2": 0.98
+  }
+}
