@@ -142,9 +142,23 @@ def create_placement_groups(args):
 
     # colocate-critic: critic reuses actor GPUs, so it never adds to num_gpus.
     colocate_critic = getattr(args, "colocate_critic", False)
+    critic_only_job = bool(
+        args.use_critic
+        and args.num_rollout is not None
+        and args.num_critic_only_steps >= args.num_rollout
+    )
 
     num_gpus = 0
-    if args.debug_train_only:
+    if critic_only_job:
+        # No actor model is created for offline critic pretraining, so do not
+        # reserve its GPU bundles.  Critic bundles come first; any explicitly
+        # requested rollout engines follow them.
+        critic_gpus = args.critic_num_nodes * args.critic_num_gpus_per_node
+        rollout_gpus = 0 if args.debug_train_only else args.rollout_num_gpus
+        num_gpus = critic_gpus + rollout_gpus
+        critic_offset = 0
+        rollout_offset = critic_gpus
+    elif args.debug_train_only:
         num_gpus = args.actor_num_nodes * args.actor_num_gpus_per_node
         rollout_offset = 0
         if args.use_critic and not colocate_critic:
@@ -173,7 +187,14 @@ def create_placement_groups(args):
     rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_offset:]
     rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_offset:]
     if args.use_critic:
-        if colocate_critic:
+        if critic_only_job:
+            critic_gpus = args.critic_num_nodes * args.critic_num_gpus_per_node
+            critic_pg = (
+                pg,
+                actor_pg_reordered_bundle_indices[:critic_gpus],
+                actor_pg_reordered_gpu_ids[:critic_gpus],
+            )
+        elif colocate_critic:
             # Critic reuses actor's PG — same GPUs, time-shared via offload/wake_up
             critic_pg = (pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids)
         else:
@@ -230,9 +251,19 @@ async def create_training_models(args, pgs, rollout_manager):
             with_opd_teacher=False,
         )
         start_rollout_ids = await critic_model.init()
-        assert len(set(start_rollout_ids)) == 1
+        if len(set(start_rollout_ids)) != 1 or not isinstance(start_rollout_ids[0], int):
+            raise RuntimeError(
+                f"critic workers returned inconsistent rollout starts: {start_rollout_ids!r}"
+            )
+        checkpoint_start_rollout_id = start_rollout_ids[0]
         if args.start_rollout_id is None:
-            args.start_rollout_id = start_rollout_ids[0]
+            args.start_rollout_id = checkpoint_start_rollout_id
+        elif checkpoint_start_rollout_id not in (0, args.start_rollout_id):
+            raise ValueError(
+                "explicit --start-rollout-id conflicts with the resumable critic "
+                f"checkpoint: explicit={args.start_rollout_id}, "
+                f"checkpoint={checkpoint_start_rollout_id}"
+            )
         await critic_model.set_rollout_manager(rollout_manager)
         if args.rollout_global_dataset:
             await rollout_manager.load.remote(args.start_rollout_id - 1)

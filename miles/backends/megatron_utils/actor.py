@@ -51,6 +51,19 @@ logging.getLogger("megatron").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
+def resolve_critic_start_rollout_id(loaded_rollout_id: int, real_critic_resume: bool) -> int:
+    """Map model checkpoint iteration to the next offline critic rollout.
+
+    A base/model-only checkpoint commonly carries iteration zero but has not
+    consumed replay rollout zero.  A resumable critic checkpoint, by contrast,
+    records the last completed rollout and must continue at ``iteration + 1``.
+    """
+
+    if not isinstance(loaded_rollout_id, int) or loaded_rollout_id < 0:
+        raise ValueError(f"invalid loaded critic rollout id: {loaded_rollout_id!r}")
+    return loaded_rollout_id + 1 if real_critic_resume else 0
+
+
 class MegatronTrainRayActor(TrainRayActor):
     @with_defer(lambda: Timer().start("train_wait"))
     def init(
@@ -195,6 +208,10 @@ class MegatronTrainRayActor(TrainRayActor):
         verify_megatron_parallel_state(self.model)
 
         if role == "critic":
+            start_rollout_id = resolve_critic_start_rollout_id(
+                loaded_rollout_id,
+                real_critic_resume,
+            )
             # Critic needs a weights_backuper so that wake_up() can restore
             # all parameters (including the randomly-initialized value head)
             # after TMS pause zeroes GPU memory.  Without this, the value head
@@ -212,7 +229,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
                 self._active_model_tag = "critic"
                 self.sleep()
-            return
+            return start_rollout_id
 
         start_rollout_id = loaded_rollout_id + 1
 
