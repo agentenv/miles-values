@@ -281,7 +281,7 @@ def test_offload_fragments_execute_only_for_distributed_optimizer_and_flag():
     assert events == []
 
 
-def test_after_step_hook_is_guarded_and_ordered_before_grad_release():
+def test_after_step_hook_runs_after_grad_release_and_cache_clear():
     tree = _parse("miles/backends/megatron_utils/model.py")
     train_one_step = _function(tree, "train_one_step")
     valid_step_guard = next(
@@ -300,10 +300,9 @@ def test_after_step_hook_is_guarded_and_ordered_before_grad_release():
         for call in _calls(valid_step_guard, "step")
         if isinstance(call.func, ast.Attribute) and ast.unparse(call.func.value) == "opt_param_scheduler"
     )
-    after_hook = _single_call(valid_step_guard, "custom_after_train_step_hook")
+    after_hook = _single_call(train_one_step, "custom_after_train_step_hook")
     item_call = _single_call(valid_step_guard, "item")
-    assert optimizer_step.lineno < scheduler_step.lineno < after_hook.lineno
-    assert scheduler_step.lineno < item_call.lineno < after_hook.lineno
+    assert optimizer_step.lineno < scheduler_step.lineno < item_call.lineno
     assert [ast.unparse(arg) for arg in after_hook.args] == [
         "args",
         "rollout_id",
@@ -311,7 +310,7 @@ def test_after_step_hook_is_guarded_and_ordered_before_grad_release():
         "model",
         "optimizer",
         "opt_param_scheduler",
-        "supervised_tokens",
+        "after_train_step_supervised_tokens",
     ]
 
     all_after_hooks = _calls(train_one_step, "custom_after_train_step_hook")
@@ -321,7 +320,16 @@ def test_after_step_hook_is_guarded_and_ordered_before_grad_release():
         for call in _calls(train_one_step, "zero_grad_buffer") + _calls(train_one_step, "zero_grad")
         if call.lineno > optimizer_step.lineno
     )
-    assert after_hook.lineno < first_release_after_update
+    clear_call = _single_call(train_one_step, "clear_memory")
+    assert item_call.lineno < first_release_after_update < clear_call.lineno < after_hook.lineno
+
+    hook_guard = next(
+        statement
+        for statement in train_one_step.body
+        if isinstance(statement, ast.If)
+        and ast.unparse(statement.test) == "custom_after_train_step_hook is not None"
+    )
+    assert after_hook in _calls(hook_guard, "custom_after_train_step_hook")
 
 
 def test_finalize_grad_wrapper_clears_backward_state_before_distributed_reload():

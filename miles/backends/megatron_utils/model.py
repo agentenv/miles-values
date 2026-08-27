@@ -528,6 +528,8 @@ def train_one_step(
     # step and subsequent zero_grad release them.
     dumper_phase_util.finalize(model)
 
+    custom_after_train_step_hook = None
+    after_train_step_supervised_tokens = None
     if not disable_optimizer and valid_step:
         # Update parameters.
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
@@ -539,23 +541,31 @@ def train_one_step(
         if args.custom_megatron_after_train_step_hook_path:
             from miles.utils.misc import load_function
 
-            supervised_tokens = supervised_tokens.item()
+            after_train_step_supervised_tokens = supervised_tokens.item()
             custom_after_train_step_hook = load_function(args.custom_megatron_after_train_step_hook_path)
-            custom_after_train_step_hook(
-                args,
-                rollout_id,
-                step_id,
-                model,
-                optimizer,
-                opt_param_scheduler,
-                supervised_tokens,
-            )
 
-    # release grad
+    # Release gradients before a post-step integration hook allocates any
+    # large weight-space temporaries.  The optimizer update and scheduler step
+    # above are already complete, and the hook contract receives no gradients.
+    # Native 256K value training otherwise retains the full gradient buffers
+    # while Yeto gathers FP32 canonical fragments, which can exhaust HBM on
+    # the terminal consolidation boundary.
     for model_chunk in model:
         model_chunk.zero_grad_buffer()
     if not disable_optimizer:
         optimizer.zero_grad()
+
+    if custom_after_train_step_hook is not None:
+        clear_memory()
+        custom_after_train_step_hook(
+            args,
+            rollout_id,
+            step_id,
+            model,
+            optimizer,
+            opt_param_scheduler,
+            after_train_step_supervised_tokens,
+        )
 
     if mpu.is_pipeline_last_stage(ignore_virtual=True):
         loss_reduced = aggregate_train_losses(losses_reduced)
