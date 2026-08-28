@@ -45,7 +45,14 @@ class LinearForLastLayer(torch.nn.Linear):
         if self.sequence_parallel:
             self.weight.sequence_parallel = True
 
-        self.weight.data.normal_(mean=0.0, std=0.02)
+        # Zero init: the head starts as a uniform distribution over bins
+        # (classification) or a constant zero value (mse). A std=0.02 init over
+        # hidden_size inputs yields ~1.4-sigma logits — a softmax confidently
+        # peaked on arbitrary interior bins, which the b48 canary measured
+        # costing hundreds of low-LR steps to un-learn before marginal
+        # matching could even begin. Zero weights are not a dead init here:
+        # dCE/dW = (p - target) h^T is nonzero at uniform p.
+        self.weight.data.zero_()
         if bias:
             self.bias.data.zero_()
 

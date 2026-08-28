@@ -954,6 +954,14 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help="sigma / bin_width ratio for HL-Gauss target distribution (default 0.75, paper recommended)",
             )
             parser.add_argument(
+                "--value-head-lr-mult",
+                type=float,
+                default=1.0,
+                help="LR multiplier for the critic value-head weight's optimizer "
+                "group (a fresh head over a pretrained backbone); scales both "
+                "max_lr and min_lr of that group",
+            )
+            parser.add_argument(
                 "--kl-coef",
                 type=float,
                 default=0.00,

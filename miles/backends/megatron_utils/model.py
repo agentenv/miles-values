@@ -157,9 +157,27 @@ def setup_model_and_optimizer(
             layer_wise_distributed_optimizer="dist" in config.optimizer.lower(),
         )
     else:
+        config_overrides = None
+        value_head_lr_mult = float(getattr(args, "value_head_lr_mult", 1.0))
+        if role == "critic" and value_head_lr_mult != 1.0:
+            from megatron.core.optimizer import get_standard_config_overrides
+            from megatron.core.optimizer.optimizer_config import ParamKey
+
+            # The value head trains from scratch while the backbone is
+            # pretrained; one shared LR either starves the head or
+            # destabilizes the backbone. The scheduler reads per-group
+            # max_lr/min_lr, so scale only the head weight's group. Passing
+            # explicit overrides replaces the None-default path, which would
+            # otherwise install the same standard overrides internally.
+            config_overrides = get_standard_config_overrides(config=config)
+            config_overrides[ParamKey(name="*output_layer.weight")] = {
+                "max_lr": config.lr * value_head_lr_mult,
+                "min_lr": config.min_lr * value_head_lr_mult,
+            }
         optimizer = get_megatron_optimizer(
             config=config,
             model_chunks=model,
+            config_overrides=config_overrides,
             use_gloo_process_groups=args.enable_gloo_process_groups,
         )
     opt_param_scheduler = get_optimizer_param_scheduler(args, optimizer)
