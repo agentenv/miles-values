@@ -44,6 +44,13 @@ class LinearForLastLayer(torch.nn.Linear):
         self.sequence_parallel = config.sequence_parallel
         if self.sequence_parallel:
             self.weight.sequence_parallel = True
+            if bias:
+                # Megatron's finalize_model_grads allreduces gradients over
+                # the TP group only for tensors carrying this marker. Without
+                # it the replicated bias receives per-sequence-shard gradients
+                # that are never TP-reduced, and the TP replicas drift apart
+                # from the first optimizer step.
+                self.bias.sequence_parallel = True
 
         # Zero init: the head starts as a uniform distribution over bins
         # (classification) or a constant zero value (mse). A std=0.02 init over

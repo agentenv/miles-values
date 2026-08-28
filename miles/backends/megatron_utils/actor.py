@@ -184,6 +184,28 @@ class MegatronTrainRayActor(TrainRayActor):
             args, role
         )
 
+        if role == "critic" and not real_critic_resume:
+            # The base torch_dist checkpoint contains an `output_layer.weight`
+            # of vocabulary shape. Megatron's LanguageModule marks that key
+            # allow_shape_mismatch by name, so a model-only warm start
+            # zero-fills the (num_bins, hidden) value head and then silently
+            # copies in the first num_bins rows of the vocabulary head instead
+            # of raising. Re-apply the head's deliberate zero init after load.
+            # reload_model_params refreshes standard-Adam FP32 masters; the TE
+            # precision-aware optimizer builds its state lazily at the first
+            # step and picks the zeros up directly.
+            zeroed = 0
+            for chunk in self.model:
+                for _name, _param in chunk.named_parameters():
+                    if "output_layer." in _name:
+                        _param.data.zero_()
+                        zeroed += 1
+            if self.optimizer is not None and hasattr(self.optimizer, "reload_model_params"):
+                self.optimizer.reload_model_params()
+            logger.info(
+                "Re-zeroed %d critic value-head tensor(s) after model-only load.", zeroed
+            )
+
         if args.custom_megatron_after_model_init_hook_path:
             from miles.utils.misc import load_function
 
