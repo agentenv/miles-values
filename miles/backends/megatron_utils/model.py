@@ -170,9 +170,22 @@ def setup_model_and_optimizer(
             # explicit overrides replaces the None-default path, which would
             # otherwise install the same standard overrides internally.
             config_overrides = get_standard_config_overrides(config=config)
-            config_overrides[ParamKey(name="*output_layer.weight")] = {
+            # Cover the bias too: for the zero-initialized categorical head it
+            # is the parameter that learns the marginal bin distribution
+            # fastest. The bias additionally merges the standard wd_mult=0
+            # bias override (no key conflict).
+            #
+            # lr_mult is inert at runtime (nothing in megatron/core or miles
+            # multiplies it into the LR) but it IS one of Megatron's param
+            # group identifier keys. Without it the head group's identifier
+            # tuple collides with the backbone group's, and
+            # DistributedOptimizer.load_state_dict resolves collisions with a
+            # silent last-wins dict -- an optimizer resume would then apply
+            # the head's scaled max_lr/min_lr to the whole backbone.
+            config_overrides[ParamKey(name=("*output_layer.weight", "*output_layer.bias"))] = {
                 "max_lr": config.lr * value_head_lr_mult,
                 "min_lr": config.min_lr * value_head_lr_mult,
+                "lr_mult": float(value_head_lr_mult),
             }
         optimizer = get_megatron_optimizer(
             config=config,
