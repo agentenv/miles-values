@@ -1,3 +1,4 @@
+import math
 from typing import Any
 
 import ray
@@ -75,6 +76,25 @@ def convert_samples_to_train_data(
 
     if samples[0].train_metadata is not None:
         train_data["metadata"] = [sample.train_metadata for sample in samples]
+
+    value_sample_weights = [
+        None
+        if sample.train_metadata is None
+        else sample.train_metadata.get("value_sample_weight")
+        for sample in samples
+    ]
+    if any(weight is not None for weight in value_sample_weights):
+        if any(weight is None for weight in value_sample_weights):
+            raise ValueError(
+                "value_sample_weight must be present on every sample in a batch"
+            )
+        normalized_weights = [float(weight) for weight in value_sample_weights]
+        if any(
+            not math.isfinite(weight) or weight <= 0
+            for weight in normalized_weights
+        ):
+            raise ValueError("value_sample_weight must be finite and positive")
+        train_data["value_sample_weights"] = normalized_weights
 
     if any(sample.multimodal_train_inputs is not None for sample in samples):
         train_data["multimodal_train_inputs"] = [sample.multimodal_train_inputs for sample in samples]
@@ -158,6 +178,7 @@ def split_train_data_by_dp(args, data, dp_size):
             "teacher_log_probs",
             "opd_reverse_kl",
             "weight_versions",
+            "value_sample_weights",
         ]:
             if key not in data:
                 continue

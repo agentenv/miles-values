@@ -173,6 +173,32 @@ class TestConvertSamplesToTrainData:
         )
         assert out["dynamic_global_batch_size"] == 16
 
+    def test_value_sample_weights_are_propagated_and_complete(self):
+        args = make_args(rewards_normalization=False)
+        samples = [make_sample(), make_sample()]
+        samples[0].train_metadata = {"value_sample_weight": 1.5}
+        samples[1].train_metadata = {"value_sample_weight": 0.5}
+
+        out = convert_samples_to_train_data(
+            args,
+            samples,
+            metadata={},
+            custom_convert_samples_to_train_data_func=None,
+            custom_reward_post_process_func=None,
+        )
+
+        assert out["value_sample_weights"] == [1.5, 0.5]
+
+        samples[1].train_metadata = {}
+        with pytest.raises(ValueError, match="must be present on every sample"):
+            convert_samples_to_train_data(
+                args,
+                samples,
+                metadata={},
+                custom_convert_samples_to_train_data_func=None,
+                custom_reward_post_process_func=None,
+            )
+
 
 # ----------------------------- _post_process_rewards -----------------------------
 
