@@ -15,6 +15,7 @@ from torch_memory_saver import torch_memory_saver
 from miles.ray.train_actor import TrainRayActor
 from miles.utils import train_dump_utils
 from miles.utils.context_utils import with_defer
+from miles.utils.critic_checkpoint import is_trained_model_only_critic
 from miles.utils.distributed_utils import get_gloo_group, init_process_group
 from miles.utils.hf_config import load_hf_config
 from miles.utils.memory_utils import clear_memory, print_memory
@@ -130,6 +131,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.args.debug_rollout_only:
             return 0
 
+        trained_model_only_critic = False
         if role == "critic":
             self.args.load = self.args.critic_load
             self.args.save = self.args.critic_save
@@ -141,6 +143,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 else None
             )
             has_critic_checkpoint = critic_tracker is not None and os.path.isfile(critic_tracker)
+            trained_model_only_critic = is_trained_model_only_critic(self.args.load)
             real_critic_resume = (
                 has_critic_checkpoint
                 and self.args.save is not None
@@ -148,6 +151,11 @@ class MegatronTrainRayActor(TrainRayActor):
             )
 
             if real_critic_resume:
+                if trained_model_only_critic:
+                    raise ValueError(
+                        "A trained model-only critic checkpoint cannot resume optimizer state; "
+                        "load it from a different --critic-save directory as a warm start."
+                    )
                 if self.args.debug_disable_optimizer:
                     raise ValueError("Real critic resume cannot use --debug-disable-optimizer.")
                 if self.args.no_save_optim:
@@ -184,7 +192,9 @@ class MegatronTrainRayActor(TrainRayActor):
             args, role
         )
 
-        if role == "critic" and not real_critic_resume:
+        manual_head_preservation = os.environ.get("MILES_CRITIC_SKIP_HEAD_REZERO") == "1"
+        preserve_value_head = trained_model_only_critic or manual_head_preservation
+        if role == "critic" and not real_critic_resume and not preserve_value_head:
             # The base torch_dist checkpoint contains an `output_layer.weight`
             # of vocabulary shape. Megatron's LanguageModule marks that key
             # allow_shape_mismatch by name, so a model-only warm start
@@ -202,8 +212,13 @@ class MegatronTrainRayActor(TrainRayActor):
                         zeroed += 1
             if self.optimizer is not None and hasattr(self.optimizer, "reload_model_params"):
                 self.optimizer.reload_model_params()
+            logger.info("Re-zeroed %d critic value-head tensor(s) after model-only load.", zeroed)
+        elif role == "critic" and preserve_value_head:
             logger.info(
-                "Re-zeroed %d critic value-head tensor(s) after model-only load.", zeroed
+                "Preserved critic value head while loading %s (contracted=%s manual_override=%s).",
+                self.args.load,
+                trained_model_only_critic,
+                manual_head_preservation,
             )
 
         if args.custom_megatron_after_model_init_hook_path:

@@ -3,6 +3,7 @@ import asyncio
 from miles.ray.placement_group import create_placement_groups, create_rollout_manager, create_training_models
 from miles.utils.arguments import parse_args
 from miles.utils.async_utils import eager_create_task
+from miles.utils.critic_checkpoint import mark_trained_model_only_critic
 from miles.utils.logging_utils import configure_logger
 from miles.utils.misc import should_run_periodic_action
 from miles.utils.tracking_utils import finish_tracking, init_tracking
@@ -80,6 +81,10 @@ async def train(args):
                     rollout_id,
                     force_sync=rollout_id == args.num_rollout - 1,
                 )
+                if args.no_save_optim:
+                    if not args.no_save_rng:
+                        raise RuntimeError("model-only critic checkpoints require --no-save-rng")
+                    mark_trained_model_only_critic(args.critic_save, rollout_id)
             if args.rollout_global_dataset:
                 await rollout_manager.save.remote(rollout_id)
 
